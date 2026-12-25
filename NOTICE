@@ -1,0 +1,37 @@
+Growit Prime
+Copyright Sourov and contributors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+---
+
+Attribution for the original open source projects this app is based on.
+These notices are kept as required by the Apache License 2.0.
+
+MusePrime, by Shihab Mahmud
+https://github.com/shihabx01/museprime
+Licensed under the Apache License 2.0.
+
+multi-agent-account-manager, by ldjx7
+Copyright 2026 ldjx7
+https://github.com/ldjx7/multi-agent-account-manager
+Licensed under the Apache License 2.0.
+
+Changes made in Growit Prime, maintained by Sourov:
+renamed the app and package id, replaced the logo and icons, removed the
+previous branding, sponsor and community links, pointed updates and support
+to https://github.com/sourovyt/Growit-Prime, and removed default sync,
+relay and telemetry endpoints so sync only uses a server the user sets up.
+
+Growit Prime is an independent open source project and is not affiliated
+with or endorsed by Meta or any other AI provider.
