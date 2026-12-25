@@ -15,7 +15,7 @@ jobs:
       - name: Unpack Growit Prime source
         run: |
           unzip -o growit-prime-source.zip
-          rm -f growit-prime-source.zip .github/workflows/bootstrap.yml
+          rm -f growit-prime-source.zip .github/workflows/bootstrap.yml .github/workflows/release.yml
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
