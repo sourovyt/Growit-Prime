@@ -29,7 +29,7 @@ Get the latest build from the [Releases page](https://github.com/sourovyt/Growit
 
 Windows note: the build is not code signed yet, so SmartScreen may show a warning. Click **More info**, then **Run anyway** if you trust this repository.
 
-Android note: until a permanent release keystore is added in GitHub secrets, the APK is debug signed for testing. It installs fine, but a later release signed build will need a fresh install. On Android you may also need to allow **Install unknown apps** for your browser or file manager.
+Android note: until a permanent release keystore is added in GitHub secrets, the APK is an optimized release build signed with a test key. The test signature may change between test releases, so uninstall the old version before installing a differently signed build. On Android you may also need to allow **Install unknown apps** for your browser or file manager.
 
 ## Build from source
 
@@ -73,7 +73,7 @@ For a permanent Android release key, add these repository secrets in GitHub. Nev
 - `ALIAS`: key alias
 - `KEY_PASSWORD`: key password
 
-Without those secrets the workflow builds a debug signed APK and says so in the release notes. It never pretends an unsigned or debug build is a signed release.
+Without those secrets the workflow builds an optimized release APK, signs it with a test key generated in CI, and says so in the release notes. It never pretends a test signed build is a permanently signed release.
 
 ## Privacy
 
