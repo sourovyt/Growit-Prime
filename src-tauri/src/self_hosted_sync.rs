@@ -1409,7 +1409,7 @@ mod tests {
   }
 
   #[test]
-  fn device_name_has_no_growit-prime_prefix_and_hw_id_is_stable() {
+  fn device_name_has_no_growit_prime_prefix_and_hw_id_is_stable() {
     let name = default_device_name();
     assert!(!name.trim().is_empty());
     assert!(!name.starts_with("Growit Prime "));

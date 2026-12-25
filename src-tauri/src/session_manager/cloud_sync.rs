@@ -2924,7 +2924,7 @@ impl SessionManager {
               if m.sync_blob_sha256.is_some() {
                 continue;
               }
-              let Some(ref lp) = m.local_path else {
+              let Some(lp) = m.local_path.as_deref() else {
                 continue;
               };
               if let Ok(safe) = Self::validate_media_cache_filename(lp) {

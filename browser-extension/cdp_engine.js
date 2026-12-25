@@ -1,5 +1,5 @@
 (() => {
-  if (self.Growit PrimeCdpEngine) return;
+  if (self.GrowitPrimeCdpEngine) return;
 
   const INTERACTIVE_ROLES = new Set([
     "button",
@@ -845,7 +845,7 @@
     return { ok: false, error: `CDP 不支持的动作类型: ${kind}` };
   }
 
-  self.Growit PrimeCdpEngine = {
+  self.GrowitPrimeCdpEngine = {
     attach,
     detach,
     detachAll,

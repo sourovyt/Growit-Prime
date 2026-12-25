@@ -373,7 +373,7 @@ function renderAccounts() {
   } else if (list[0]) {
     selectedKey = `${list[0].providerId}::${list[0].uuid}`;
     select.value = selectedKey;
-    void chrome.storage.local.set({ growit-prime_selected_account: selectedKey });
+    void chrome.storage.local.set({ "growit-prime_selected_account": selectedKey });
   }
 }
 
@@ -692,7 +692,7 @@ function updateActiveAssistantMessage(task) {
 
 function setMode(nextMode) {
   mode = nextMode === "agent" ? "agent" : "chat";
-  void chrome.storage.local.set({ growit-prime_panel_mode: mode });
+  void chrome.storage.local.set({ "growit-prime_panel_mode": mode });
   $("#mode-chat-btn").classList.toggle("active", mode === "chat");
   $("#mode-agent-btn").classList.toggle("active", mode === "agent");
   $("#wrap-include-page").classList.toggle("hidden", mode === "agent");
@@ -794,7 +794,7 @@ $("#settings-toggle-btn").addEventListener("click", () => {
 
 $("#lang-btn").addEventListener("click", () => {
   lang = lang === "zh" ? "en" : "zh";
-  void chrome.storage.local.set({ growit-prime_panel_lang: lang });
+  void chrome.storage.local.set({ "growit-prime_panel_lang": lang });
   applyLanguage();
 });
 
@@ -814,7 +814,7 @@ $("#cfg-save-btn").addEventListener("click", async () => {
 
 $("#account-select").addEventListener("change", (ev) => {
   selectedKey = ev.target.value || "";
-  void chrome.storage.local.set({ growit-prime_selected_account: selectedKey });
+  void chrome.storage.local.set({ "growit-prime_selected_account": selectedKey });
 });
 
 $("#mode-chat-btn").addEventListener("click", () => setMode("chat"));
@@ -919,14 +919,14 @@ async function bootstrap() {
     "growit-prime_panel_mode",
     RELOAD_SNAPSHOT_KEY,
   ]);
-  if (saved?.growit-prime_panel_lang === "zh" || saved?.growit-prime_panel_lang === "en") {
-    lang = saved.growit-prime_panel_lang;
+  if (saved?.["growit-prime_panel_lang"] === "zh" || saved?.["growit-prime_panel_lang"] === "en") {
+    lang = saved["growit-prime_panel_lang"];
   }
-  if (typeof saved?.growit-prime_selected_account === "string") {
-    selectedKey = saved.growit-prime_selected_account;
+  if (typeof saved?.["growit-prime_selected_account"] === "string") {
+    selectedKey = saved["growit-prime_selected_account"];
   }
-  if (saved?.growit-prime_panel_mode === "agent" || saved?.growit-prime_panel_mode === "chat") {
-    setMode(saved.growit-prime_panel_mode);
+  if (saved?.["growit-prime_panel_mode"] === "agent" || saved?.["growit-prime_panel_mode"] === "chat") {
+    setMode(saved["growit-prime_panel_mode"]);
   }
   const snap = saved?.[RELOAD_SNAPSHOT_KEY];
   if (snap && typeof snap === "object" && Date.now() - Number(snap.ts || 0) <= 5 * 60 * 1000) {

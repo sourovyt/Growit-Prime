@@ -20,13 +20,13 @@ type NodeProbe = (String, String, Result<(u64, String), String>);
 
 #[cfg(target_os = "ios")]
 extern "C" {
-  fn Growit PrimeSingBoxStart(config: *const c_char, error: *mut c_char, capacity: usize) -> usize;
-  fn Growit PrimeSingBoxStop(handle: usize);
+  fn GrowitPrimeSingBoxStart(config: *const c_char, error: *mut c_char, capacity: usize) -> usize;
+  fn GrowitPrimeSingBoxStop(handle: usize);
 }
 
 #[cfg(target_os = "ios")]
 fn engine_api() -> Result<(Start, Stop), String> {
-  Ok((Growit PrimeSingBoxStart, Growit PrimeSingBoxStop))
+  Ok((GrowitPrimeSingBoxStart, GrowitPrimeSingBoxStop))
 }
 
 #[cfg(target_os = "android")]
@@ -39,9 +39,9 @@ fn engine_api() -> Result<(Start, Stop), String> {
       let load_error = |error| format!("加载移动端 sing-box 失败: {error}");
       let library = Library::new("libgrowit_prime_sing_box.so").map_err(load_error)?;
       let start = *library
-        .get::<Start>(b"Growit PrimeSingBoxStart\0")
+        .get::<Start>(b"GrowitPrimeSingBoxStart\0")
         .map_err(load_error)?;
-      let stop = *library.get::<Stop>(b"Growit PrimeSingBoxStop\0").map_err(load_error)?;
+      let stop = *library.get::<Stop>(b"GrowitPrimeSingBoxStop\0").map_err(load_error)?;
       Ok((library, start, stop))
     })
     .as_ref()

@@ -34,8 +34,8 @@ func writeError(buf *C.char, capacity C.size_t, msg string) {
 	s[n] = 0
 }
 
-//export Growit PrimeSingBoxStart
-func Growit PrimeSingBoxStart(config *C.char, errorBuffer *C.char, errorCapacity C.size_t) (handle C.size_t) {
+//export GrowitPrimeSingBoxStart
+func GrowitPrimeSingBoxStart(config *C.char, errorBuffer *C.char, errorCapacity C.size_t) (handle C.size_t) {
 	defer func() {
 		if recover() != nil {
 			writeError(errorBuffer, errorCapacity, "sing-box 初始化异常")
@@ -69,8 +69,8 @@ func Growit PrimeSingBoxStart(config *C.char, errorBuffer *C.char, errorCapacity
 	return C.size_t(cgo.NewHandle(instance))
 }
 
-//export Growit PrimeSingBoxStop
-func Growit PrimeSingBoxStop(rawHandle C.size_t) {
+//export GrowitPrimeSingBoxStop
+func GrowitPrimeSingBoxStop(rawHandle C.size_t) {
 	if rawHandle == 0 {
 		return
 	}

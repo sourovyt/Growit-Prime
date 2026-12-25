@@ -590,7 +590,7 @@ async function cleanupAutomationSession() {
   takeoverPaused = false;
   activeEngine = "";
   await Promise.allSettled([
-    self.Growit PrimeCdpEngine ? self.Growit PrimeCdpEngine.detachAll() : Promise.resolve(),
+    self.GrowitPrimeCdpEngine ? self.GrowitPrimeCdpEngine.detachAll() : Promise.resolve(),
     syncManagedTabNetworkGuard(),
     ...ids.map((id) => hideTabOverlay(id)),
   ]);
@@ -704,9 +704,9 @@ async function collectTabSnapshot(tabId, opts = {}) {
 
   const preferCdp = Boolean(opts.preferCdp) && !takeoverPaused;
   let snapshot = null;
-  if (preferCdp && self.Growit PrimeCdpEngine) {
+  if (preferCdp && self.GrowitPrimeCdpEngine) {
     try {
-      snapshot = await self.Growit PrimeCdpEngine.collectSnapshotCdp(tab.id, opts);
+      snapshot = await self.GrowitPrimeCdpEngine.collectSnapshotCdp(tab.id, opts);
     } catch {
       snapshot = null;
     }
@@ -858,11 +858,11 @@ async function executeBrowserAction(tabId, action, opts = {}) {
   const usesElementId = Boolean(action?.elementId || action?.element_id);
   const cdpActive =
     preferCdp &&
-    self.Growit PrimeCdpEngine &&
-    (activeEngine === "cdp" || self.Growit PrimeCdpEngine.isAttached(tab.id));
+    self.GrowitPrimeCdpEngine &&
+    (activeEngine === "cdp" || self.GrowitPrimeCdpEngine.isAttached(tab.id));
   if (cdpActive) {
     try {
-      actRes = await self.Growit PrimeCdpEngine.performActionCdp(tab.id, action);
+      actRes = await self.GrowitPrimeCdpEngine.performActionCdp(tab.id, action);
     } catch (err) {
       actRes = usesElementId ? { ok: false, error: String(err?.message || err) } : null;
     }
@@ -909,8 +909,8 @@ async function triggerUserTakeover() {
   if (activeTask.status !== "running" && activeTask.status !== "waiting_approval") return;
 
   takeoverPaused = true;
-  if (typeof activeAgentTabId === "number" && self.Growit PrimeCdpEngine) {
-    await self.Growit PrimeCdpEngine.detach(activeAgentTabId);
+  if (typeof activeAgentTabId === "number" && self.GrowitPrimeCdpEngine) {
+    await self.GrowitPrimeCdpEngine.detach(activeAgentTabId);
   }
   activeTask = {
     ...activeTask,
@@ -1142,8 +1142,8 @@ async function handleServerMessage(msg) {
   if (type === "user_intervention_required") {
     if (activeTask && activeTask.taskId === msg.taskId) {
       takeoverPaused = true;
-      if (typeof activeAgentTabId === "number" && self.Growit PrimeCdpEngine) {
-        await self.Growit PrimeCdpEngine.detach(activeAgentTabId);
+      if (typeof activeAgentTabId === "number" && self.GrowitPrimeCdpEngine) {
+        await self.GrowitPrimeCdpEngine.detach(activeAgentTabId);
       }
       activeTask = {
         ...activeTask,
