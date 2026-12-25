@@ -250,10 +250,20 @@ pub struct LanServerStarted {
   pub cancel_tx: oneshot::Sender<()>,
 }
 
-pub fn validate_sync_passphrase(raw: &str) -> Result<String, String> {
+/// Minimum length for a passphrase chosen for any NEW sync setup or any
+/// newly encrypted bundle/event/blob. The bundle guards every account cookie,
+/// so a short passphrase is offline-brute-forceable if the file leaks.
+pub const MIN_NEW_SYNC_PASSPHRASE_CHARS: usize = 12;
+/// Legacy minimum, only for decrypting/importing data that was created
+/// before the 12 character rule. Never use this to create new ciphertext.
+pub const MIN_LEGACY_SYNC_PASSPHRASE_CHARS: usize = 4;
+
+fn validate_sync_passphrase_with_min(raw: &str, min_chars: usize) -> Result<String, String> {
   let trimmed = raw.trim();
-  if trimmed.chars().count() < 4 {
-    return Err("同步口令至少需要 4 个字符".to_string());
+  if trimmed.chars().count() < min_chars {
+    return Err(format!(
+      "同步口令至少需要 {min_chars} 个字符，请设置更长的口令后重试（旧备份仍可用原口令解密导入）"
+    ));
   }
   if trimmed.len() > 256 {
     return Err("同步口令长度不能超过 256 字节".to_string());
@@ -261,8 +271,27 @@ pub fn validate_sync_passphrase(raw: &str) -> Result<String, String> {
   Ok(trimmed.to_string())
 }
 
+/// Validate a passphrase for decrypting or importing existing data.
+/// Short legacy passphrases stay usable here so old bundles still open.
+pub fn validate_sync_passphrase(raw: &str) -> Result<String, String> {
+  validate_sync_passphrase_with_min(raw, MIN_LEGACY_SYNC_PASSPHRASE_CHARS)
+}
+
+/// Validate a passphrase for new sync setup or newly encrypted data.
+pub fn validate_new_sync_passphrase(raw: &str) -> Result<String, String> {
+  validate_sync_passphrase_with_min(raw, MIN_NEW_SYNC_PASSPHRASE_CHARS)
+}
+
 pub fn encrypt_sync_bundle(payload: &SyncBundlePayload, passphrase: &str) -> Result<String, String> {
-  let pass = validate_sync_passphrase(passphrase)?;
+  encrypt_sync_bundle_with_min(payload, passphrase, MIN_NEW_SYNC_PASSPHRASE_CHARS)
+}
+
+fn encrypt_sync_bundle_with_min(
+  payload: &SyncBundlePayload,
+  passphrase: &str,
+  min_chars: usize,
+) -> Result<String, String> {
+  let pass = validate_sync_passphrase_with_min(passphrase, min_chars)?;
   let raw_json = serde_json::to_vec(payload).map_err(|e| format!("序列化同步数据失败: {e}"))?;
   let (plaintext, bundle_version) = if raw_json.len() > SYNC_BUNDLE_GZIP_THRESHOLD_BYTES {
     use std::io::Write as _;
@@ -425,7 +454,7 @@ pub fn encrypt_sync_event_json<T: Serialize>(
   passphrase: &str,
   scope: &str,
 ) -> Result<String, String> {
-  let pass = validate_sync_passphrase(passphrase)?;
+  let pass = validate_new_sync_passphrase(passphrase)?;
   let plaintext =
     serde_json::to_vec(value).map_err(|e| format!("序列化增量事件失败: {e}"))?;
   let master = cached_event_master_key(&pass, scope);
@@ -502,7 +531,7 @@ pub fn encrypt_sync_blob_envelope(
   if plaintext.len() > MAX_SYNC_BLOB_RAW_BYTES {
     return Err("附件体积超出 14MB 同步上限".to_string());
   }
-  let pass = validate_sync_passphrase(passphrase)?;
+  let pass = validate_new_sync_passphrase(passphrase)?;
   let master = cached_event_master_key(&pass, scope);
   let plain_hash = Sha256::digest(plaintext);
   let salt_full = derive_event_subkey(&master, &[b"salt:", plain_hash.as_slice()].concat())?;
@@ -562,11 +591,14 @@ pub fn decrypt_sync_blob_envelope(
     .map_err(|_| "同步口令不匹配或附件密文已损坏".to_string())
 }
 
+/// Auto-generated LAN share passphrase. 12 digits so a captured bundle is
+/// not trivially brute-forced during/after the short share window, and so
+/// it satisfies MIN_NEW_SYNC_PASSPHRASE_CHARS.
 pub fn generate_lan_pin() -> String {
-  let mut buf = [0u8; 4];
+  let mut buf = [0u8; 8];
   OsRng.fill_bytes(&mut buf);
-  let val = 100_000 + (u32::from_le_bytes(buf) % 900_000);
-  format!("{val:06}")
+  let val = 100_000_000_000u64 + (u64::from_le_bytes(buf) % 900_000_000_000u64);
+  format!("{val:012}")
 }
 
 pub fn derive_lan_token(port: u16, passphrase: &str) -> String {
@@ -1375,6 +1407,10 @@ pub struct CloudSyncPushResult {
 pub struct CloudSyncConfigQrResult {
   pub config_uri: String,
   pub qr_svg: String,
+  /// Always false for codes generated now: no password, token or sync
+  /// passphrase is embedded. Kept explicit so the UI can say so.
+  pub includes_secrets: bool,
+  pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1386,18 +1422,19 @@ pub struct CloudSyncSharePayload {
   pub url: String,
   #[serde(default)]
   pub username: String,
-  #[serde(default)]
+  #[serde(default, skip_serializing_if = "String::is_empty")]
   pub password: String,
   #[serde(default)]
   pub filename: String,
   #[serde(default)]
   pub auth_header_name: String,
-  #[serde(default)]
+  #[serde(default, skip_serializing_if = "String::is_empty")]
   pub auth_token: String,
   #[serde(default)]
   pub gist_id: String,
   #[serde(default)]
   pub slot_id: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
   pub sync_passphrase: String,
   #[serde(default = "default_true_flag")]
   pub auto_sync_enabled: bool,
@@ -1598,28 +1635,83 @@ pub fn validate_cloud_sync_request_config(
   }
 }
 
+impl CloudSyncSharePayload {
+  /// True only for legacy config codes generated before secrets were
+  /// removed from the QR/link payload. New codes never carry these.
+  pub fn has_legacy_secrets(&self) -> bool {
+    !self.password.trim().is_empty()
+      || !self.auth_token.trim().is_empty()
+      || !self.sync_passphrase.trim().is_empty()
+  }
+
+  fn without_secrets(&self) -> Self {
+    let mut clean = self.clone();
+    clean.password.clear();
+    clean.auth_token.clear();
+    clean.sync_passphrase.clear();
+    clean
+  }
+}
+
+/// Validate only the non-secret target of a shared config (URL, slot, gist
+/// id, header name). Passwords/tokens/passphrases are entered manually on
+/// the receiving device, so they must not be required here.
+fn validate_cloud_sync_share_target(payload: &CloudSyncSharePayload) -> Result<(), String> {
+  match payload.provider {
+    CloudSyncProvider::Webdav => {
+      let _ = normalize_webdav_target(&payload.url, Some(&payload.filename))?;
+      Ok(())
+    }
+    CloudSyncProvider::Http => {
+      let _ = normalize_http_sync_url(&payload.url, "HTTP 同步端点")?;
+      let header_name = payload.auth_header_name.trim();
+      if !header_name.is_empty()
+        && header_name
+          .bytes()
+          .any(|b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+      {
+        return Err("自定义认证头名称仅支持字母、数字、- 和 _".to_string());
+      }
+      Ok(())
+    }
+    CloudSyncProvider::Cloudflare => {
+      let _ = normalize_http_sync_url(&payload.url, "Cloudflare Worker")?;
+      let _ = normalize_cloud_slot_id(&payload.slot_id)?;
+      Ok(())
+    }
+    CloudSyncProvider::GithubGist => {
+      let _ = normalize_github_gist_filename(Some(&payload.filename))?;
+      if normalize_github_gist_id(&payload.gist_id)?.is_none() {
+        return Err("尚未绑定 GitHub Gist ID，请先从源设备上传或填写已有 Gist ID".to_string());
+      }
+      Ok(())
+    }
+    CloudSyncProvider::SelfHosted => {
+      let _ = crate::self_hosted_sync::normalize_self_hosted_url(&payload.url)?;
+      Ok(())
+    }
+  }
+}
+
 pub fn encode_cloud_sync_config_uri(
   payload: &CloudSyncSharePayload,
 ) -> Result<CloudSyncConfigQrResult, String> {
-  let req_cfg = CloudSyncRequestConfig {
-    provider: payload.provider,
-    url: payload.url.clone(),
-    username: payload.username.clone(),
-    password: payload.password.clone(),
-    filename: Some(payload.filename.clone()),
-    auth_header_name: payload.auth_header_name.clone(),
-    auth_token: payload.auth_token.clone(),
-    gist_id: payload.gist_id.clone(),
-    slot_id: payload.slot_id.clone(),
-    sync_realtime_enabled: payload.sync_realtime_enabled,
-  };
-  validate_cloud_sync_request_config(&req_cfg, true)?;
-  let _ = validate_sync_passphrase(&payload.sync_passphrase)?;
-  let json = serde_json::to_vec(payload).map_err(|e| format!("序列化云同步配置失败: {e}"))?;
+  validate_cloud_sync_share_target(payload)?;
+  // Security: the QR/link is only base64url JSON, not encryption. Never
+  // embed the password, auth token or sync passphrase in it. The other
+  // device receives the server URL and username only, and the user types
+  // the secrets there manually.
+  let clean = payload.without_secrets();
+  let json = serde_json::to_vec(&clean).map_err(|e| format!("序列化云同步配置失败: {e}"))?;
   let encoded = URL_SAFE_NO_PAD.encode(json);
   let config_uri = format!("{CLOUD_SYNC_CFG_PREFIX}{encoded}");
   let qr_svg = render_qr_svg(&config_uri)?;
-  Ok(CloudSyncConfigQrResult { config_uri, qr_svg })
+  Ok(CloudSyncConfigQrResult {
+    config_uri,
+    qr_svg,
+    includes_secrets: false,
+    message: "配置码仅包含服务地址与用户名，不包含密码、令牌或同步口令；请在另一台设备上手动填写。".to_string(),
+  })
 }
 
 pub fn decode_cloud_sync_config_uri(raw: &str) -> Result<CloudSyncSharePayload, String> {
@@ -1642,20 +1734,13 @@ pub fn decode_cloud_sync_config_uri(raw: &str) -> Result<CloudSyncSharePayload, 
   if payload.filename.trim().is_empty() {
     payload.filename = "growit-prime-sync.maam".to_string();
   }
-  let req_cfg = CloudSyncRequestConfig {
-    provider: payload.provider,
-    url: payload.url.clone(),
-    username: payload.username.clone(),
-    password: payload.password.clone(),
-    filename: Some(payload.filename.clone()),
-    auth_header_name: payload.auth_header_name.clone(),
-    auth_token: payload.auth_token.clone(),
-    gist_id: payload.gist_id.clone(),
-    slot_id: payload.slot_id.clone(),
-    sync_realtime_enabled: payload.sync_realtime_enabled,
-  };
-  validate_cloud_sync_request_config(&req_cfg, true)?;
-  let _ = validate_sync_passphrase(&payload.sync_passphrase)?;
+  validate_cloud_sync_share_target(&payload)?;
+  // Legacy codes embedded the passphrase; validate it with the legacy
+  // minimum so old codes still import. New codes leave it empty for
+  // manual entry on the receiving device.
+  if !payload.sync_passphrase.trim().is_empty() {
+    let _ = validate_sync_passphrase(&payload.sync_passphrase)?;
+  }
   Ok(payload)
 }
 
@@ -2567,10 +2652,10 @@ mod tests {
       }),
     };
 
-    let encrypted = encrypt_sync_bundle(&payload, "pass1234").expect("encrypt ok");
+    let encrypted = encrypt_sync_bundle(&payload, "pass1234-longer").expect("encrypt ok");
     let err = decrypt_sync_bundle(&encrypted, "wrong999").unwrap_err();
     assert!(err.contains("口令错误"));
-    let dec = decrypt_sync_bundle(&encrypted, "pass1234").expect("decrypt ok");
+    let dec = decrypt_sync_bundle(&encrypted, "pass1234-longer").expect("decrypt ok");
     assert_eq!(dec.accounts.len(), 1);
     assert_eq!(dec.accounts[0].alias, "work@example.com");
     assert_eq!(dec.proxy_pools.len(), 1);
@@ -2589,8 +2674,18 @@ mod tests {
 
     let mut legacy_payload = dec;
     legacy_payload.app_config = None;
-    let legacy_enc = encrypt_sync_bundle(&legacy_payload, "pass1234").expect("legacy encrypt");
+    let legacy_enc = encrypt_sync_bundle_with_min(
+      &legacy_payload,
+      "pass1234",
+      MIN_LEGACY_SYNC_PASSPHRASE_CHARS,
+    )
+    .expect("legacy encrypt");
     let legacy_dec = decrypt_sync_bundle(&legacy_enc, "pass1234").expect("legacy decrypt");
+    // New bundles must refuse the short legacy passphrase.
+    assert!(encrypt_sync_bundle(&legacy_payload, "pass1234").is_err());
+    assert!(validate_new_sync_passphrase("short-pass").is_err());
+    assert!(validate_new_sync_passphrase("long-enough-pass").is_ok());
+    assert!(validate_sync_passphrase("pass1234").is_ok());
     assert!(legacy_dec.app_config.is_none());
   }
 
@@ -2697,8 +2792,19 @@ mod tests {
     let decoded = decode_cloud_sync_config_uri(&qr.config_uri).expect("decode cfg");
     assert_eq!(decoded.provider, CloudSyncProvider::Cloudflare);
     assert_eq!(decoded.slot_id, "mac-mini");
-    assert_eq!(decoded.auth_token, "slot-token-9988");
-    assert_eq!(decoded.sync_passphrase, "my-e2ee-passphrase");
+    assert!(!qr.includes_secrets);
+    assert!(decoded.auth_token.is_empty());
+    assert!(decoded.password.is_empty());
+    assert!(decoded.sync_passphrase.is_empty());
+    assert!(!decoded.has_legacy_secrets());
+    let raw_json = String::from_utf8(
+      URL_SAFE_NO_PAD
+        .decode(qr.config_uri.trim_start_matches(CLOUD_SYNC_CFG_PREFIX))
+        .expect("decode b64"),
+    )
+    .expect("utf8");
+    assert!(!raw_json.contains("slot-token-9988"));
+    assert!(!raw_json.contains("my-e2ee-passphrase"));
 
     let mut gist_payload = payload.clone();
     gist_payload.provider = CloudSyncProvider::GithubGist;
@@ -2712,6 +2818,19 @@ mod tests {
     let gist_decoded = decode_cloud_sync_config_uri(&gist_qr.config_uri).expect("decode gist cfg");
     assert_eq!(gist_decoded.provider, CloudSyncProvider::GithubGist);
     assert_eq!(gist_decoded.gist_id, "0123456789abcdef");
+  }
+
+  #[test]
+  fn legacy_cloud_sync_config_uri_with_secrets_still_decodes() {
+    // Shape generated before secrets were removed from the QR payload.
+    let legacy_json = r#"{"v":1,"provider":"webdav","url":"https://dav.example.com/dav/","username":"me@example.com","password":"old-password","filename":"growit-prime-sync.maam","authHeaderName":"","authToken":"","gistId":"","slotId":"default","syncPassphrase":"old-pass","autoSyncEnabled":true}"#;
+    let uri = format!(
+      "{CLOUD_SYNC_CFG_PREFIX}{}",
+      URL_SAFE_NO_PAD.encode(legacy_json.as_bytes())
+    );
+    let decoded = decode_cloud_sync_config_uri(&uri).expect("legacy decode");
+    assert!(decoded.has_legacy_secrets());
+    assert_eq!(decoded.username, "me@example.com");
   }
 
   #[test]

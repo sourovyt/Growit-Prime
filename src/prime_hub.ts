@@ -100,6 +100,8 @@ export const PRIME_CATEGORIES: Array<{ id: PrimeCategory; label: string }> = [
 const ACCOUNT_TAGS_STORAGE_KEY = "growit-prime_account_tags_v1";
 const BROADCAST_HISTORY_KEY = "growit-prime_broadcast_history_v1";
 const PRIVACY_PIN_KEY = "growit-prime_privacy_pin_hash_v1";
+const PRIVACY_PIN_ATTEMPTS_KEY = "growit-prime_privacy_pin_attempts_v1";
+const PIN_PBKDF2_ITERATIONS = 210000;
 
 export interface BroadcastTargetResult {
   key: string;
@@ -181,6 +183,8 @@ let privacyModalMode: "setup" | "disable" = "setup";
 let privacyDraftPin = "";
 let privacyDraftConfirm = "";
 let privacyModalError = "";
+let privacyPinFailures = 0;
+let privacyPinLockedUntilMs = 0;
 
 function escapeHtml(raw: string): string {
   return String(raw)
@@ -231,6 +235,18 @@ export function initPrimeHubState(): void {
     privacyPinHash = "";
     privacyLocked = false;
   }
+
+  try {
+    const rawAttempts = localStorage.getItem(PRIVACY_PIN_ATTEMPTS_KEY);
+    if (rawAttempts) {
+      const parsed = JSON.parse(rawAttempts) as { failures?: number; lockedUntilMs?: number };
+      privacyPinFailures = Math.max(0, Math.floor(parsed.failures ?? 0));
+      privacyPinLockedUntilMs = Math.max(0, Math.floor(parsed.lockedUntilMs ?? 0));
+    }
+  } catch {
+    privacyPinFailures = 0;
+    privacyPinLockedUntilMs = 0;
+  }
 }
 
 function saveAccountTags(): void {
@@ -253,7 +269,103 @@ function saveBroadcastHistory(): void {
   }
 }
 
-async function hashPin(pin: string): Promise<string> {
+// The PIN is a screen lock only. It does not encrypt accounts, cookies or
+// any other data. The stored verifier is a salted PBKDF2 hash so a leaked
+// localStorage value is not a trivially reversible unsalted hash of a
+// 4-digit PIN, and failed attempts back off with a stored lockout.
+interface PinRecordV2 {
+  v: 2;
+  algo: string;
+  iterations: number;
+  salt: string;
+  hash: string;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = "";
+  bytes.forEach((b) => {
+    bin += String.fromCharCode(b);
+  });
+  return btoa(bin);
+}
+
+function base64ToBytes(raw: string): Uint8Array {
+  const bin = atob(raw);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+async function derivePinHashBase64(
+  pin: string,
+  salt: Uint8Array,
+  iterations: number
+): Promise<string | null> {
+  if (typeof crypto === "undefined" || !crypto.subtle) return null;
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(`growit-prime:pin:v2:${pin}`),
+    "PBKDF2",
+    false,
+    ["deriveBits"]
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt: salt as BufferSource, iterations },
+    key,
+    256
+  );
+  return bytesToBase64(new Uint8Array(bits));
+}
+
+function fallbackIteratedHash(pin: string, saltB64: string, iterations: number): string {
+  // Only used where WebCrypto is unavailable. Still salted and iterated,
+  // but much weaker than PBKDF2, so it is labelled as a fallback.
+  let h = 2166136261;
+  const input = `growit-prime:pin:v2:${saltB64}:${pin}`;
+  for (let round = 0; round < iterations; round += 1) {
+    for (let i = 0; i < input.length; i += 1) {
+      h ^= input.charCodeAt(i) + round;
+      h = Math.imul(h, 16777619);
+    }
+  }
+  return `fnv1a_${(h >>> 0).toString(16)}`;
+}
+
+async function createPinRecord(pin: string): Promise<string> {
+  const salt = new Uint8Array(16);
+  if (typeof crypto !== "undefined" && crypto.getRandomValues) {
+    crypto.getRandomValues(salt);
+  } else {
+    for (let i = 0; i < salt.length; i += 1) salt[i] = Math.floor(Math.random() * 256);
+  }
+  const saltB64 = bytesToBase64(salt);
+  const derived = await derivePinHashBase64(pin, salt, PIN_PBKDF2_ITERATIONS);
+  const record: PinRecordV2 = derived
+    ? {
+        v: 2,
+        algo: "PBKDF2-SHA256",
+        iterations: PIN_PBKDF2_ITERATIONS,
+        salt: saltB64,
+        hash: derived,
+      }
+    : {
+        v: 2,
+        algo: "fnv1a-iterated-fallback",
+        iterations: 50000,
+        salt: saltB64,
+        hash: fallbackIteratedHash(pin, saltB64, 50000),
+      };
+  return JSON.stringify(record);
+}
+
+async function legacyHashPin(pin: string): Promise<string> {
   const input = `growit-prime:pin:v1:${pin}`;
   if (typeof crypto !== "undefined" && crypto.subtle) {
     const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
@@ -261,13 +373,97 @@ async function hashPin(pin: string): Promise<string> {
       .map((b) => b.toString(16).padStart(2, "0"))
       .join("");
   }
-  // Fallback deterministic hash if WebCrypto unavailable
   let h = 2166136261;
   for (let i = 0; i < input.length; i += 1) {
     h ^= input.charCodeAt(i);
     h = Math.imul(h, 16777619);
   }
   return `fnv1a_${(h >>> 0).toString(16)}`;
+}
+
+function parsePinRecord(raw: string): PinRecordV2 | null {
+  try {
+    const parsed = JSON.parse(raw) as PinRecordV2;
+    if (
+      parsed &&
+      parsed.v === 2 &&
+      typeof parsed.salt === "string" &&
+      typeof parsed.hash === "string" &&
+      typeof parsed.iterations === "number"
+    ) {
+      return parsed;
+    }
+  } catch {
+    // legacy plain hash string
+  }
+  return null;
+}
+
+async function verifyPin(pin: string): Promise<{ ok: boolean; needsMigration: boolean }> {
+  const record = parsePinRecord(privacyPinHash);
+  if (record) {
+    const iterations = Math.min(2000000, Math.max(1000, Math.floor(record.iterations)));
+    let candidate: string | null = null;
+    if (record.algo === "PBKDF2-SHA256") {
+      candidate = await derivePinHashBase64(pin, base64ToBytes(record.salt), iterations);
+    } else {
+      candidate = fallbackIteratedHash(pin, record.salt, iterations);
+    }
+    return {
+      ok: candidate !== null && constantTimeEqual(candidate, record.hash),
+      needsMigration: false,
+    };
+  }
+  const candidate = await legacyHashPin(pin);
+  return { ok: constantTimeEqual(candidate, privacyPinHash), needsMigration: true };
+}
+
+async function migratePinRecordIfNeeded(pin: string, needsMigration: boolean): Promise<void> {
+  if (!needsMigration) return;
+  privacyPinHash = await createPinRecord(pin);
+  try {
+    localStorage.setItem(PRIVACY_PIN_KEY, privacyPinHash);
+  } catch {
+    // ignore storage errors; the in-memory record still applies
+  }
+}
+
+function savePinAttempts(): void {
+  try {
+    localStorage.setItem(
+      PRIVACY_PIN_ATTEMPTS_KEY,
+      JSON.stringify({ failures: privacyPinFailures, lockedUntilMs: privacyPinLockedUntilMs })
+    );
+  } catch {
+    // ignore
+  }
+}
+
+function pinLockoutRemainingMs(): number {
+  return Math.max(0, privacyPinLockedUntilMs - Date.now());
+}
+
+function pinLockoutMessage(): string {
+  const secs = Math.ceil(pinLockoutRemainingMs() / 1000);
+  return `Too many incorrect PIN attempts. Try again in ${secs} seconds.`;
+}
+
+function recordPinFailure(): string {
+  privacyPinFailures += 1;
+  if (privacyPinFailures >= 3) {
+    const delaySecs = Math.min(300, 5 * 2 ** (privacyPinFailures - 3));
+    privacyPinLockedUntilMs = Date.now() + delaySecs * 1000;
+    savePinAttempts();
+    return pinLockoutMessage();
+  }
+  savePinAttempts();
+  return "Incorrect PIN. Try again.";
+}
+
+function recordPinSuccess(): void {
+  privacyPinFailures = 0;
+  privacyPinLockedUntilMs = 0;
+  savePinAttempts();
 }
 
 export function getAccountCategory(providerId: string, uuid: string): Exclude<PrimeCategory, "all"> {
@@ -1052,9 +1248,9 @@ export function renderPrivacyLockOverlay(): string {
       <div class="ph-lock-card">
         <img src="/growit-prime-logo-rounded.png" alt="Growit Prime" class="ph-lock-logo" draggable="false" />
         <h2 class="ph-lock-title">Growit Prime Locked</h2>
-        <p class="ph-lock-sub">Enter your 4-digit PIN to unlock your AI sessions</p>
+        <p class="ph-lock-sub">Enter your 4-digit PIN to unlock this screen. The PIN only locks the screen. It does not encrypt your accounts or data.</p>
         <div class="ph-pin-dots">${dots}</div>
-        ${privacyPinError ? `<div class="ph-pin-err">${escapeHtml(privacyPinError)}</div>` : `<div class="ph-pin-err-spacer"></div>`}
+        ${privacyPinError || pinLockoutRemainingMs() > 0 ? `<div class="ph-pin-err">${escapeHtml(privacyPinError || pinLockoutMessage())}</div>` : `<div class="ph-pin-err-spacer"></div>`}
         <div class="ph-keypad">
           ${digits
             .map((d) => {
@@ -1083,8 +1279,8 @@ export function renderPrivacyPinModal(): string {
         </div>
         <p class="ph-modal-sub">${
           isDisable
-            ? "Your isolated AI sessions are protected by a local 4-digit PIN on launch."
-            : "Protect all your logged-in Muse, ChatGPT, Gemini, Claude & DeepSeek sessions with a local 4-digit PIN."
+            ? "A local 4-digit PIN locks this app screen on launch. It only locks the screen. It does not encrypt your accounts, cookies or data, and it does not protect files on this device."
+            : "Set a local 4-digit PIN to lock this app screen. It only locks the screen. It does not encrypt your accounts, cookies or data, and it does not protect files on this device."
         }</p>
         ${
           isDisable
@@ -1494,12 +1690,21 @@ export function bindPrimeHubEvents(state: ManagerSnapshot, cb: PrimeHubCallbacks
         cb.rerender();
         return;
       }
+      if (pinLockoutRemainingMs() > 0) {
+        privacyPinEntry = "";
+        privacyPinError = pinLockoutMessage();
+        cb.rerender();
+        return;
+      }
       if (privacyPinEntry.length >= 4) return;
       privacyPinEntry += key;
       privacyPinError = "";
       if (privacyPinEntry.length === 4) {
-        const candidate = await hashPin(privacyPinEntry);
-        if (candidate === privacyPinHash) {
+        const enteredPin = privacyPinEntry;
+        const result = await verifyPin(enteredPin);
+        if (result.ok) {
+          recordPinSuccess();
+          await migratePinRecordIfNeeded(enteredPin, result.needsMigration);
           privacyLocked = false;
           privacyPinEntry = "";
           privacyPinError = "";
@@ -1508,7 +1713,7 @@ export function bindPrimeHubEvents(state: ManagerSnapshot, cb: PrimeHubCallbacks
           return;
         }
         privacyPinEntry = "";
-        privacyPinError = "Incorrect PIN. Try again.";
+        privacyPinError = recordPinFailure();
       }
       cb.rerender();
     });
@@ -1556,7 +1761,8 @@ export function bindPrimeHubEvents(state: ManagerSnapshot, cb: PrimeHubCallbacks
       cb.rerender();
       return;
     }
-    privacyPinHash = await hashPin(privacyDraftPin);
+    privacyPinHash = await createPinRecord(privacyDraftPin);
+    recordPinSuccess();
     try {
       localStorage.setItem(PRIVACY_PIN_KEY, privacyPinHash);
     } catch {
@@ -1567,7 +1773,7 @@ export function bindPrimeHubEvents(state: ManagerSnapshot, cb: PrimeHubCallbacks
     privacyDraftConfirm = "";
     privacyModalError = "";
     cb.onLockStateChange();
-    cb.showToast("Privacy PIN Lock enabled");
+    cb.showToast("PIN screen lock enabled. It does not encrypt your data.");
     cb.rerender();
   });
 
@@ -1586,12 +1792,18 @@ export function bindPrimeHubEvents(state: ManagerSnapshot, cb: PrimeHubCallbacks
       cb.rerender();
       return;
     }
-    const candidate = await hashPin(privacyDraftPin);
-    if (candidate !== privacyPinHash) {
-      privacyModalError = "Current PIN is incorrect.";
+    if (pinLockoutRemainingMs() > 0) {
+      privacyModalError = pinLockoutMessage();
       cb.rerender();
       return;
     }
+    const result = await verifyPin(privacyDraftPin);
+    if (!result.ok) {
+      privacyModalError = recordPinFailure();
+      cb.rerender();
+      return;
+    }
+    recordPinSuccess();
     privacyPinHash = "";
     privacyLocked = false;
     privacyModalOpen = false;
@@ -1599,11 +1811,12 @@ export function bindPrimeHubEvents(state: ManagerSnapshot, cb: PrimeHubCallbacks
     privacyModalError = "";
     try {
       localStorage.removeItem(PRIVACY_PIN_KEY);
+      localStorage.removeItem(PRIVACY_PIN_ATTEMPTS_KEY);
     } catch {
       // ignore
     }
     cb.onLockStateChange();
-    cb.showToast("Privacy PIN Lock disabled");
+    cb.showToast("PIN screen lock disabled");
     cb.rerender();
   });
 }

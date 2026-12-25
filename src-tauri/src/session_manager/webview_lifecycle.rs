@@ -1700,12 +1700,14 @@ impl SessionManager {
       if url.scheme() == "growit-prime-desktop" {
         use base64::Engine as _;
         let mut req_id = String::new();
-        let mut approved = false;
         let mut payload_b64 = String::new();
+        // SECURITY: any "approved" query parameter is ignored. This URL
+        // is page-controlled, so it can never assert user approval;
+        // native code treats the action as unapproved and prompts with
+        // a native dialog when the approval mode requires it.
         for (k, v) in url.query_pairs() {
           match k.as_ref() {
             "id" => req_id = v.into_owned(),
-            "approved" => approved = v.as_ref() == "1" || v.as_ref() == "true",
             "payload" => payload_b64 = v.into_owned(),
             _ => {}
           }
@@ -1721,7 +1723,7 @@ impl SessionManager {
               let wv_cb = wv_label_for_nav.clone();
               tauri::async_runtime::spawn(async move {
                 mgr_cb
-                  .handle_desktop_webview_action(&app_cb, key_cb, wv_cb, req_id, raw_json, approved)
+                  .handle_desktop_webview_action(&app_cb, key_cb, wv_cb, req_id, raw_json)
                   .await;
               });
             }
@@ -3860,8 +3862,14 @@ impl SessionManager {
         let app_e = app.clone();
         tauri::async_runtime::spawn(async move {
           let actions = crate::desktop_tools::parse_desktop_action_json(&raw_json);
-          let (res_ok, host_label, summary_text) = if actions.is_empty() {
-            (false, "远程电脑".to_string(), "未解析到有效的 growit-prime-desktop 指令".to_string())
+          // approved_by_user here comes from the mobile native layer,
+          // which shows its own confirmation dialog (unlike desktop,
+          // where page-asserted approval is ignored entirely). Sensitive
+          // reads (file/clipboard/screenshot/UI tree) are no longer
+          // ReadOnly, so they now also require that native approval;
+          // needs_approval tells the bridge card to ask for it.
+          let (res_ok, host_label, summary_text, needs_approval) = if actions.is_empty() {
+            (false, "远程电脑".to_string(), "未解析到有效的 growit-prime-desktop 指令".to_string(), false)
           } else {
             let (remote_hosts, webdav_cfg, local_dev_id, caller_name) = {
               let locked = mgr.inner.lock().await;
@@ -3885,14 +3893,16 @@ impl SessionManager {
                 false,
                 "远程电脑".to_string(),
                 "当前没有在线且已开启远程控制的桌面端设备".to_string(),
+                false,
               )
             } else if let Err(err) =
               crate::extensions::verify_remote_control_sync_access(&app_e, &webdav_cfg.url).await
             {
-              (false, "远程电脑".to_string(), err)
+              (false, "远程电脑".to_string(), err, false)
             } else {
               let mut parts = Vec::new();
               let mut all_ok = true;
+              let mut needs_approval = false;
               let mut last_host = remote_hosts
                 .first()
                 .map(|h| h.1.clone())
@@ -3906,6 +3916,7 @@ impl SessionManager {
                   )
                 {
                   all_ok = false;
+                  needs_approval = true;
                   parts.push(format!("[{}] 需要用户先点击确认授权才可执行", act.tool));
                   continue;
                 }
@@ -3979,12 +3990,13 @@ impl SessionManager {
                 }
               }
 
-              (all_ok, last_host, parts.join("\n\n"))
+              (all_ok, last_host, parts.join("\n\n"), needs_approval)
             }
           };
 
           let res_payload = serde_json::json!({
             "ok": res_ok,
+            "needsApproval": needs_approval,
             "hostName": host_label,
             "summaryText": summary_text,
           });

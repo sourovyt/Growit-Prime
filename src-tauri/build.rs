@@ -162,13 +162,33 @@ const APP_COMMANDS: &[&str] = &[
   "stop_group_relay",
 ];
 
+/// Dormant pro hooks (official server/relay URLs, pro public key, and the
+/// closed extensions_local plugin) are baked in ONLY when the builder
+/// explicitly opts in with GROWIT_PRIME_ALLOW_PRO_HOOKS=1. A plain local
+/// or CI build ignores pro.env, .env.local and extensions_local, and any
+/// of the URL/key variables present in the environment are overridden
+/// with empty values so option_env! cannot pick them up by accident.
+fn pro_hooks_allowed() -> bool {
+  std::env::var("GROWIT_PRIME_ALLOW_PRO_HOOKS")
+    .map(|v| v.trim() == "1")
+    .unwrap_or(false)
+}
+
 fn inject_local_build_env() {
   const KEYS: &[&str] = &["GROWIT_PRIME_SERVER_URL", "DIEHAO_PRO_PUBLIC_KEY_B64", "GROWIT_PRIME_RELAY_URL"];
+  println!("cargo:rerun-if-env-changed=GROWIT_PRIME_ALLOW_PRO_HOOKS");
   for key in KEYS {
     println!("cargo:rerun-if-env-changed={key}");
   }
   println!("cargo:rerun-if-changed=src/extensions_local/pro.env");
   println!("cargo:rerun-if-changed=../.env.local");
+
+  if !pro_hooks_allowed() {
+    for key in KEYS {
+      println!("cargo:rustc-env={key}=");
+    }
+    return;
+  }
 
   let mut resolved = std::collections::HashMap::<String, String>::new();
   for env_path in ["src/extensions_local/pro.env", "../.env.local"] {
@@ -242,7 +262,7 @@ fn main() {
   let mut attributes = tauri_build::Attributes::new()
     .app_manifest(tauri_build::AppManifest::new().commands(APP_COMMANDS));
 
-  if std::path::Path::new("src/extensions_local/mod.rs").exists() {
+  if pro_hooks_allowed() && std::path::Path::new("src/extensions_local/mod.rs").exists() {
     println!("cargo:rustc-cfg=has_local_extensions");
     if let Ok(raw) = std::fs::read_to_string("src/extensions_local/commands.txt") {
       let refs: Vec<&'static str> = raw

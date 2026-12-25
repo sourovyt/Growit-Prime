@@ -1298,9 +1298,9 @@ mod tests {
         updated_at_ms: 2000,
       },
     };
-    let ct = crate::sync_bundle::encrypt_sync_event_json(&payload, "pass1234", EVENT_SCOPE_DEFAULT)
+    let ct = crate::sync_bundle::encrypt_sync_event_json(&payload, "pass1234-longer", EVENT_SCOPE_DEFAULT)
       .expect("encrypt event");
-    let dec = decrypt_event_payload(&ct, "pass1234").expect("decrypt event");
+    let dec = decrypt_event_payload(&ct, "pass1234-longer").expect("decrypt event");
     match dec {
       SyncEventPayload::NoteUpsert { note } => {
         assert_eq!(note.id, "note-1");
@@ -1315,16 +1315,16 @@ mod tests {
   fn sync_blob_envelope_deterministic_roundtrip_and_wrong_passphrase() {
     let raw = b"binary-media-payload-\x00\x01\xff-hello";
     let (h1, env1) =
-      crate::sync_bundle::encrypt_sync_blob_envelope(raw, "pass1234", EVENT_SCOPE_DEFAULT)
+      crate::sync_bundle::encrypt_sync_blob_envelope(raw, "pass1234-longer", EVENT_SCOPE_DEFAULT)
         .expect("encrypt blob 1");
     let (h2, env2) =
-      crate::sync_bundle::encrypt_sync_blob_envelope(raw, "pass1234", EVENT_SCOPE_DEFAULT)
+      crate::sync_bundle::encrypt_sync_blob_envelope(raw, "pass1234-longer", EVENT_SCOPE_DEFAULT)
         .expect("encrypt blob 2");
     assert_eq!(h1.len(), 64);
     assert_eq!(h1, h2);
     assert_eq!(env1, env2);
     let plain =
-      crate::sync_bundle::decrypt_sync_blob_envelope(&env1, "pass1234", EVENT_SCOPE_DEFAULT)
+      crate::sync_bundle::decrypt_sync_blob_envelope(&env1, "pass1234-longer", EVENT_SCOPE_DEFAULT)
         .expect("decrypt blob");
     assert_eq!(plain, raw);
     assert!(
@@ -1399,9 +1399,9 @@ mod tests {
       },
     ];
     for p in variants {
-      let ct = crate::sync_bundle::encrypt_sync_event_json(&p, "pass1234", EVENT_SCOPE_DEFAULT)
+      let ct = crate::sync_bundle::encrypt_sync_event_json(&p, "pass1234-longer", EVENT_SCOPE_DEFAULT)
         .expect("encrypt remote event");
-      let dec = decrypt_event_payload(&ct, "pass1234").expect("decrypt remote event");
+      let dec = decrypt_event_payload(&ct, "pass1234-longer").expect("decrypt remote event");
       let raw1 = serde_json::to_value(&p).unwrap();
       let raw2 = serde_json::to_value(&dec).unwrap();
       assert_eq!(raw1, raw2);

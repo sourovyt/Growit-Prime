@@ -1,4 +1,29 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  Cleartext HTTP is denied by default. The only exception is loopback
+  (localhost and its subdomains such as tauri.localhost, plus 127.0.0.1),
+  which local services and the app shell may need.
+
+  Android network security config cannot express private IP ranges
+  (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), so cleartext to LAN IP
+  addresses cannot be scoped here and is denied. Impact by feature:
+  - Provider logins use HTTPS and are unaffected.
+  - LAN sync bundle transfer runs over native Rust TCP sockets, which
+    this config does not govern, and is unaffected.
+  - WebDAV or self-hosted sync over plain HTTP to a LAN IP address from
+    Android will now fail; use HTTPS, or localhost if the server runs on
+    the same device. The Kotlin httpRequest helper already restricts
+    plain HTTP to private hosts, but this config is the platform-level
+    backstop for WebViews and any other Java networking.
+-->
 <network-security-config>
-    <base-config cleartextTrafficPermitted="true" />
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
 </network-security-config>

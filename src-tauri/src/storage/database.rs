@@ -352,6 +352,14 @@ impl Reader<'_> {
       notes: reader.collection("notes", "")?,
       cloud_account,
     };
+    if store.settings.telemetry_consent_version < 1 {
+      // One-time telemetry opt-in migration (see storage.rs): a stored
+      // true from before this field existed may be the old default-on,
+      // not an explicit choice, so turn it off once. The next write
+      // persists consent version 1 with the user's later choice.
+      store.settings.telemetry_enabled = false;
+      store.settings.telemetry_consent_version = 1;
+    }
     for pool in &mut store.proxy_pools {
       pool.subscription_nodes = reader.collection("proxy_nodes", &pool.id)?;
     }
@@ -507,11 +515,26 @@ impl Database {
     };
     transaction.commit()?;
     connection.execute_batch("PRAGMA journal_mode=WAL;")?;
+    // The database now holds every secret the legacy JSON did, so do not
+    // retain a second plaintext copy: delete accounts.json after a
+    // verified migration, and delete any accounts.json.bak left behind by
+    // older versions once the database has loaded successfully.
     if migrated {
-      if let Err(error) = fs::rename(&legacy, &backup) {
-        eprintln!("旧数据保留在原路径，备份重命名失败：{error}");
+      if let Err(error) = fs::remove_file(&legacy) {
+        eprintln!("旧明文数据文件删除失败：{error}");
       }
       trim_cache(&mut store);
+    }
+    if backup.try_exists().unwrap_or(false) {
+      if let Err(error) = fs::remove_file(&backup) {
+        eprintln!("旧明文备份文件删除失败：{error}");
+      }
+    }
+    for suffix in ["", "-wal", "-shm"] {
+      let file = directory.join(format!("accounts.db{suffix}"));
+      if file.exists() {
+        crate::private_file::restrict_private_file(&file);
+      }
     }
     let mut database = Self { connection, index };
     if recover_interrupted(&mut store) {
@@ -751,7 +774,7 @@ mod tests {
   }
 
   #[test]
-  fn legacy_json_migrates_to_sqlite_and_creates_backup() {
+  fn legacy_json_migrates_to_sqlite_and_removes_plaintext() {
     let dir = TempDir::new("migrate");
     let legacy = dir.0.join("accounts.json");
     let mut initial = AccountsStoreFile::default();
@@ -768,7 +791,8 @@ mod tests {
     assert!(notice.is_none());
     assert!(storage.error().is_none());
     assert!(dir.0.join("accounts.db").exists());
-    assert!(dir.0.join("accounts.json.bak").exists());
+    // Plaintext legacy copies must not be retained after migration.
+    assert!(!dir.0.join("accounts.json.bak").exists());
     assert!(!legacy.exists());
     assert_eq!(store.group_chats.len(), 1);
     assert_eq!(store.group_chats[0].messages.len(), 2);

@@ -394,6 +394,21 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
 };
 
 const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[]) => string]> = [
+  [
+    /^同步口令至少需要\s*(\d+)\s*个字符，请设置更长的口令后重试（旧备份仍可用原口令解密导入）$/,
+    (_, n) =>
+      `Sync passphrase must be at least ${n} characters. Set a longer passphrase and try again. Old backups can still be decrypted and imported with their original passphrase.`,
+  ],
+  [
+    /^已导入服务地址与用户名。配置码不包含密码、令牌或同步口令，请在本页手动填写后保存并开启同步。$/,
+    () =>
+      "Server URL and username imported. The config code does not contain your password, token or sync passphrase. Enter them manually on this page, then save and turn sync on.",
+  ],
+  [
+    /^警告：这是旧版配置码，内含明文密码、令牌或同步口令。导入已完成，请勿再分享旧码，并在源设备重新生成新配置码。$/,
+    () =>
+      "Warning: that was a legacy config code containing a plaintext password, token or sync passphrase. Import finished. Do not share the old code again, and generate a new config code on the source device.",
+  ],
   [/^(.+?)\s*·\s*每日$/, (_, p) => `${tBackend(p)} · Daily`],
   [/^(.+?)\s*·\s*每月$/, (_, p) => `${tBackend(p)} · Monthly`],
   [/^(?:已使用|已用)\s*(\d+(?:\.\d+)?)%$/, (_, pct) => `Used ${pct}%`],

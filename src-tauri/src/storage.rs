@@ -741,8 +741,17 @@ pub struct AppSettings {
   pub minimize_to_tray: bool,
   #[serde(default)]
   pub prevent_sleep: bool,
-  #[serde(default = "default_true")]
+  /// Opt-in only. Defaults to false for new installs, and stores written
+  /// before telemetry_consent_version existed are migrated to false on
+  /// load (see migrate_from_value), because a persisted true from the
+  /// old default cannot be told apart from an explicit opt-in.
+  #[serde(default)]
   pub telemetry_enabled: bool,
+  /// 0 in stores written before the opt-in migration, 1 afterwards.
+  /// AppSettings::default() (new installs) starts at 1 with telemetry
+  /// off, so only an explicit settings toggle can turn it on.
+  #[serde(default)]
+  pub telemetry_consent_version: u8,
   #[serde(default = "default_global_shortcut")]
   pub global_shortcut: String,
   #[serde(default = "default_ui_zoom_percent")]
@@ -810,7 +819,8 @@ impl Default for AppSettings {
     Self {
       minimize_to_tray: true,
       prevent_sleep: false,
-      telemetry_enabled: true,
+      telemetry_enabled: false,
+      telemetry_consent_version: 1,
       global_shortcut: default_global_shortcut(),
       ui_zoom_percent: default_ui_zoom_percent(),
       download_directory: None,
@@ -2247,6 +2257,22 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       .and_then(|v| v.as_bool())
     {
       settings.telemetry_enabled = telemetry_enabled;
+    }
+    let telemetry_consent_version = settings_obj
+      .get("telemetryConsentVersion")
+      .or_else(|| settings_obj.get("telemetry_consent_version"))
+      .and_then(|v| v.as_u64())
+      .unwrap_or(0);
+    if telemetry_consent_version < 1 {
+      // One-time opt-in migration: telemetry used to default on, and a
+      // stored true may just be that default rather than a choice the
+      // user made. Turn it off once; the user can re-enable it in
+      // Settings, after which consent version 1 keeps their choice.
+      settings.telemetry_enabled = false;
+      settings.telemetry_consent_version = 1;
+      dirty = true;
+    } else {
+      settings.telemetry_consent_version = telemetry_consent_version.min(u8::MAX as u64) as u8;
     }
     if let Some(shortcut) = settings_obj
       .get("globalShortcut")
@@ -4017,6 +4043,30 @@ mod tests {
     let (migrated_auto, _) = migrate_from_value(with_auto).expect("migrate settings with autoApprove");
     assert!(!migrated_auto.settings.minimize_to_tray);
     assert!(migrated_auto.settings.auto_approve);
+  }
+
+  #[test]
+  fn telemetry_defaults_off_and_legacy_default_on_migrates_off() {
+    assert!(!AppSettings::default().telemetry_enabled);
+    // Store written before the opt-in migration: telemetry true with no
+    // consent version may be the old default, so it migrates to off.
+    let legacy = serde_json::json!({
+      "version": 1,
+      "accounts": [],
+      "settings": { "telemetryEnabled": true }
+    });
+    let (migrated, dirty) = migrate_from_value(legacy).expect("migrate legacy telemetry");
+    assert!(!migrated.settings.telemetry_enabled);
+    assert_eq!(migrated.settings.telemetry_consent_version, 1);
+    assert!(dirty);
+    // After migration, an explicit opt-in is kept.
+    let opted_in = serde_json::json!({
+      "version": 1,
+      "accounts": [],
+      "settings": { "telemetryEnabled": true, "telemetryConsentVersion": 1 }
+    });
+    let (kept, _) = migrate_from_value(opted_in).expect("migrate opted-in telemetry");
+    assert!(kept.settings.telemetry_enabled);
   }
 
   #[test]

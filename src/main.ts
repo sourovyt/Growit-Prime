@@ -18,6 +18,29 @@ function localizeAccountAlias(alias: string | null | undefined): string {
   return clean === "已登录账号" ? t("已登录账号") : (alias ?? "");
 }
 
+function isHttpLanSyncUrl(raw: string): boolean {
+  try {
+    const url = new URL(raw.trim());
+    if (url.protocol !== "http:") return false;
+    const host = url.hostname.toLowerCase();
+    if (host === "localhost" || host.endsWith(".local") || host.endsWith(".localhost")) return true;
+    const parts = host.split(".").map((part) => Number(part));
+    if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
+      return false;
+    }
+    const [a, b] = parts;
+    return (
+      a === 10 ||
+      a === 127 ||
+      (a === 192 && b === 168) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 169 && b === 254)
+    );
+  } catch {
+    return false;
+  }
+}
+
 function trackFeature(feature: string): void {
   const clean = feature.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "_").slice(0, 64);
   if (!clean) return;
@@ -4313,7 +4336,10 @@ function renderAppLogoSvg(className: string): string {
 }
 
 function normalizeCloudProviderUi(provider?: CloudSyncProvider | null): "self_hosted" | "webdav" {
-  return provider === "webdav" ? "webdav" : "self_hosted";
+  // HTTP, Cloudflare and GitHub Gist share the WebDAV-style form (URL,
+  // username, token, passphrase) so a secret-free config code for those
+  // providers can still be completed manually on this device.
+  return provider === "self_hosted" ? "self_hosted" : "webdav";
 }
 
 function loadSavedIncludeProxy(fallback: boolean): boolean {
@@ -8328,8 +8354,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             `
                 : `
               <div class="modal-hint">${tHtml("默认仅通过本地局域网点对点直连（3 分钟或最多 3 次拉取后自动关闭）。")}</div>
+              <div class="modal-hint">${tHtml("局域网共享使用本地网络 HTTP 传输，内容已加密。仅在可信 Wi-Fi 或有线网络中开启，分享码与口令不要发给他人。")}</div>
               <div class="sync-inline-row">
-                <input id="sync-lan-share-pass" class="modal-input" maxlength="64" placeholder="${tHtml("同步口令（留空自动生成 6 数字 PIN）")}" value="${escapeHtml(modal.lanSharePassDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
+                <input id="sync-lan-share-pass" class="modal-input" maxlength="64" placeholder="${tHtml("同步口令（至少 12 位，留空自动生成 12 位数字 PIN）")}" value="${escapeHtml(modal.lanSharePassDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
                 <button id="sync-lan-start-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.lanShareBusy ? t("开启中...") : shareInfo && !isRelayActive ? t("重新开启") : t("开启共享")}</button>
               </div>
             `
@@ -8379,7 +8406,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <details class="sync-section sync-collapse-box" ${syncModal.cloudConfigQr ? "open" : ""}>
             <summary class="sync-collapse-summary">${summaryText}</summary>
             <div class="sync-collapse-body">
-              <div class="modal-hint">${tHtml("配置码包含当前服务地址、账号凭据与端到端加密口令，仅限本人设备间绑定。")}</div>
+              <div class="modal-hint">${tHtml("配置码仅包含服务地址与用户名，不包含密码、令牌或同步口令。请在另一台设备上手动填写密码、令牌与同步口令。")}</div>
               <div class="sync-ops-row">
                 ${showGen ? `<button id="sync-cloud-cfg-gen-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${syncModal.cloudConfigQrBusy ? t("生成中...") : t("生成配置二维码")}</button>` : ""}
                 ${
@@ -8496,7 +8523,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <span>${tHtml("后台自动备份包含全量配置（Cookie + 内置大脑 + MCP + 网关 / IM + 代理池）")}</span>
             </label>
             <div class="sync-inline-row">
-              <input id="sync-webdav-sync-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("设置端到端加密口令（至少 4 ，本机加密不传服务端）")}" value="${escapeHtml(modal.webdavSyncPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
+              <input id="sync-webdav-sync-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("设置端到端加密口令（至少 12 位，本机加密不传服务端）")}" value="${escapeHtml(modal.webdavSyncPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
               <button id="sync-webdav-auto-save-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavAutoSaving ? t("保存中...") : syncActive ? t("保存设置") : t("开启官方同步")}</button>
             </div>
           </div>
@@ -8587,7 +8614,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <span>${tHtml("后台自动备份包含全量配置（Cookie + 内置大脑 + MCP + 网关 / IM + 代理池）")}</span>
             </label>
             <div class="sync-inline-row">
-              <input id="sync-webdav-sync-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("端到端加密口令（至少 4 ，本机加密不传服务端）")}" value="${escapeHtml(modal.webdavSyncPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
+              <input id="sync-webdav-sync-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("端到端加密口令（至少 12 位，本机加密不传服务端）")}" value="${escapeHtml(modal.webdavSyncPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
               <button id="sync-webdav-auto-save-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavAutoSaving ? t("保存中...") : t("保存设置")}</button>
             </div>
           </div>
@@ -8613,7 +8640,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   ? `<input id="sync-sh-invite" class="modal-input" maxlength="128" placeholder="${tHtml("注册邀请码（若服务端未设置 INVITE_CODE 可留空）")}" value="${escapeHtml(modal.selfHostedInviteDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />`
                   : ""
               }
-              <input id="sync-sh-e2ee-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("端到端加密口令（至少 4 ，本机加密不传服务端）")}" value="${escapeHtml(modal.webdavSyncPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
+              <input id="sync-sh-e2ee-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("端到端加密口令（至少 12 位，本机加密不传服务端）")}" value="${escapeHtml(modal.webdavSyncPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
               <div class="sync-ops-row">
                 <button id="sync-sh-submit-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.selfHostedAuthBusy ? t("连接中...") : modal.selfHostedAuthMode === "register" ? t("注册并连接同步") : t("登录并连接同步")}</button>
               </div>
@@ -8637,11 +8664,26 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <input id="sync-webdav-filename" class="modal-input" maxlength="128" placeholder="${tHtml("同步文件名（默认 maam-sync.maam）")}" value="${escapeHtml(modal.webdavFilenameDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
               <button id="sync-webdav-test-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavTestBusy ? t("测试中...") : t("测试连接")}</button>
             </div>
+            ${
+              syncModal.cloudProvider !== "webdav"
+                ? `
+            <div class="modal-hint">${tHtml("当前为 {0} 同步。配置码不包含令牌，请在此手动填写令牌与下方同步口令。", escapeHtml(syncModal.cloudProvider))}</div>
+            <div class="sync-inline-row">
+              <input id="sync-cloud-token" class="modal-input" type="password" maxlength="512" placeholder="${tHtml("访问令牌（手动填写，不会包含在配置码中）")}" value="${escapeHtml(syncModal.cloudAuthTokenDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
+              <input id="sync-cloud-header" class="modal-input" maxlength="64" placeholder="${tHtml("认证头名称（可选，默认 Authorization）")}" value="${escapeHtml(syncModal.cloudAuthHeaderDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
+            </div>
+            <div class="sync-inline-row">
+              <input id="sync-cloud-gist-id" class="modal-input" maxlength="128" placeholder="GitHub Gist ID" value="${escapeHtml(syncModal.cloudGistIdDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
+              <input id="sync-cloud-slot" class="modal-input" maxlength="64" placeholder="${tHtml("Cloudflare 槽位名")}" value="${escapeHtml(syncModal.cloudSlotIdDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
+            </div>
+            `
+                : ""
+            }
             ${modal.webdavHint ? `<div class="modal-hint">${escapeHtml(tBackend(modal.webdavHint))}</div>` : ""}
           </div>
           <div class="sync-section">
             <div class="sync-section-title">${tHtml("端到端加密上传与合并")}</div>
-            <input id="sync-webdav-sync-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("设置/输入端到端加密口令（至少 4 ，两端需一致）")}" value="${escapeHtml(modal.webdavSyncPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
+            <input id="sync-webdav-sync-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("设置/输入端到端加密口令（至少 12 位，两端需一致）")}" value="${escapeHtml(modal.webdavSyncPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
             <div class="sync-ops-row">
               <button id="sync-webdav-push-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPushBusy ? t("加密上传中...") : t("加密上传到云端")}</button>
               <button id="sync-webdav-pull-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPullBusy ? t("拉取解密中...") : t("从云端拉取并合并")}</button>
@@ -8702,7 +8744,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="sync-section-title">${tHtml("导出加密备份（.maam）")}</div>
             <div class="modal-hint">${tHtml("AES-256-GCM 端到端加密包含所有账号、时区、群聊与 Cookie 登录态（代理配置按上方开关决定）。")}</div>
             <div class="sync-inline-row">
-              <input id="sync-file-export-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("设置加密口令（至少 4 ）")}" value="${escapeHtml(modal.fileExportPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
+              <input id="sync-file-export-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("设置加密口令（至少 12 位）")}" value="${escapeHtml(modal.fileExportPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
               <button id="sync-file-export-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.fileExportBusy ? t("导出中...") : t("导出备份")}</button>
             </div>
             ${
@@ -8751,6 +8793,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           </label>
           ${syncAccountPickerHtml}
           ${tabBody}
+          ${modal.tab === "webdav" && isHttpLanSyncUrl(modal.webdavUrlDraft) ? `<div class="modal-hint">${tHtml("当前同步地址使用局域网 HTTP 明文传输。同步内容本身已加密，但密码与令牌在局域网内可能被窃听，仅在可信网络中使用，优先使用 HTTPS。")}</div>` : ""}
+          ${summary?.restoredAppConfig ? `<div class="modal-hint">${tHtml("全量配置已恢复。Computer Use、MCP、IM、浏览器桥接与自动批准等危险功能保持关闭，需在本机设置中手动开启。")}</div>` : ""}
           ${
             summary
               ? `<div class="sync-summary-box">${tHtml("同步成功：新增 {0} 个账号，更新 {1} 个账号，写入 {2} 个登录态{3}{4}{5}{6}", summary.addedAccounts, summary.updatedAccounts, summary.importedCookieAccounts, summary.mergedGroups > 0 ? t("，合并 {0} 个群聊", summary.mergedGroups) : "", (summary.mergedProxyPools ?? 0) > 0 ? t("，合并 {0} 个代理池", summary.mergedProxyPools ?? 0) : "", summary.restoredAppConfig ? t("，已恢复全量配置{0}", (summary.mergedMcpServers ?? 0) > 0 ? t("（含 {0} 个 MCP）", summary.mergedMcpServers ?? 0) : "") : "", summary.skippedCookieAccounts > 0 ? t("（{0} 个 Cookie 写入跳过）", summary.skippedCookieAccounts) : "")}</div>`
@@ -9205,10 +9249,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       ` : ""}
       <div class="setting-field">
         <label class="setting-row" for="modal-telemetry-enabled-checkbox">
-          <span class="setting-label">${tHtml("匿名使用统计（帮助改进常用功能与稳定性）")}</span>
+          <span class="setting-label">${tHtml("使用统计（默认关闭，仅在你开启后上报）")}</span>
           <input id="modal-telemetry-enabled-checkbox" class="setting-checkbox" type="checkbox" ${modal.telemetryEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
         </label>
-        <div class="modal-hint">${tHtml("仅上报功能计数、版本号与平台等匿名指标，不包含账号、Cookie、聊天记录、提示词或代理地址；取消勾选后立即停止统计。")}</div>
+        <div class="modal-hint">${tHtml("默认关闭。开启后仅上报功能计数、版本号、平台与随机安装标识，不包含账号、Cookie、聊天记录、提示词或代理地址；取消勾选后立即停止统计。")}</div>
       </div>
       <div class="setting-field">
         <div class="setting-field-head">
@@ -17337,7 +17381,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       ? "official"
       : normalizeCloudProviderUi(w?.provider);
     const initialCloudProvider: CloudSyncProvider =
-      initialCloudMode === "webdav" ? "webdav" : "self_hosted";
+      initialCloudMode === "webdav" ? (w?.provider ?? "webdav") : "self_hosted";
     const preferCloudTab = Boolean(
       (w?.provider === "self_hosted" && (w.url?.trim() || w.authToken?.trim())) ||
         w?.autoSyncEnabled
@@ -20229,7 +20273,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       tab: initialTab,
       minimizeToTray: state.settings.minimizeToTray,
       preventSleep: Boolean(state.settings.preventSleep),
-      telemetryEnabled: state.settings.telemetryEnabled ?? true,
+      telemetryEnabled: state.settings.telemetryEnabled ?? false,
       diagSummary: "",
       diagPreview: null,
       diagBusy: false,
@@ -20900,7 +20944,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const officialAcct =
       nextMode === "official" && snap.cloudAccount?.loggedIn ? snap.cloudAccount : null;
     cur.cloudMode = nextMode;
-    cur.cloudProvider = savedUiProvider;
+    cur.cloudProvider = nextMode === "webdav" ? (w.provider ?? "webdav") : "self_hosted";
     cur.cloudDraftsByProvider = {};
     cur.webdavUrlDraft = officialAcct ? officialAcct.serverUrl : (w.url ?? "");
     cur.webdavUserDraft = officialAcct ? officialAcct.username : (w.username ?? "");
@@ -21424,7 +21468,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
-        cur.webdavHint = t("同步设置已保存");
+        cur.webdavHint =
+          cur.webdavSyncPassDraft.trim().length > 0 && cur.webdavSyncPassDraft.trim().length < 12
+            ? t("同步设置已保存。当前口令少于 12 位，旧备份仍可拉取解密，但新建备份与上传需要先在所有设备改用至少 12 位口令。")
+            : t("同步设置已保存");
       }
     } catch (err) {
       if (modal === cur) cur.error = String(err);
@@ -21508,7 +21555,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         cur.tab = "webdav";
         cur.cloudConfigImportDraft = "";
         syncCloudModalDrafts(cur, snapshot);
-        cur.webdavHint = t("已导入云端同步配置并完成首轮同步");
+        const statusNote = snapshot.settings.webdav?.lastSyncStatus ?? "";
+        cur.webdavHint = statusNote.includes("手动填写")
+          ? t("已导入服务地址与用户名，请手动填写密码、令牌与同步口令后保存并开启同步")
+          : statusNote.includes("旧版配置码")
+            ? t("警告：旧版配置码内含明文凭据，导入已完成，请勿再分享旧码")
+            : t("已导入云端同步配置并完成首轮同步");
       }
     } catch (err) {
       if (modal === cur) cur.error = String(err);

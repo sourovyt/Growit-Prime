@@ -202,12 +202,49 @@ fn is_newer_version(current: &str, latest: &str) -> bool {
   c.is_prerelease && !l.is_prerelease
 }
 
-fn is_allowed_github_host(host: &str) -> bool {
-  let lower = host.to_ascii_lowercase();
-  lower == "github.com"
-    || lower.ends_with(".github.com")
-    || lower == "githubusercontent.com"
-    || lower.ends_with(".githubusercontent.com")
+// Update downloads are restricted to this repo's GitHub release assets.
+// github.com URLs must point into sourovyt/Growit-Prime releases; the only
+// other allowed hosts are the two GitHub release-asset CDN hosts that
+// github.com redirects to (their paths are opaque signed URLs, so no repo
+// check is possible there). Any other *.github.com or
+// *.githubusercontent.com host is rejected. The compile-time official
+// server host (empty in release builds) remains allowed as a deliberate
+// build-time trust anchor.
+fn is_allowed_release_asset_url(url: &Url) -> bool {
+  let Some(host) = url.host_str() else {
+    return false;
+  };
+  let host = host.to_ascii_lowercase();
+  match host.as_str() {
+    "github.com" => url
+      .path()
+      .to_ascii_lowercase()
+      .starts_with("/sourovyt/growit-prime/releases/download/"),
+    "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => true,
+    _ => is_allowed_server_host(&host),
+  }
+}
+
+// Final URL after redirects for update metadata fetches: the manifest on
+// github.com (repo path checked), the GitHub API for this repo, the
+// release-asset CDN hosts, or the compile-time server host.
+fn is_allowed_update_fetch_url(url: &Url) -> bool {
+  if is_allowed_http_loopback(url) {
+    return url.host_str().is_some_and(is_allowed_server_host);
+  }
+  if url.scheme() != "https" {
+    return false;
+  }
+  let Some(host) = url.host_str() else {
+    return false;
+  };
+  if host.eq_ignore_ascii_case("api.github.com") {
+    return url
+      .path()
+      .to_ascii_lowercase()
+      .starts_with("/repos/sourovyt/growit-prime/");
+  }
+  is_allowed_release_asset_url(url)
 }
 
 fn validate_download_url(raw: &str) -> Result<Url, String> {
@@ -216,7 +253,8 @@ fn validate_download_url(raw: &str) -> Result<Url, String> {
     return Err("仅允许通过 HTTPS 下载更新包".to_string());
   }
   let host = parsed.host_str().ok_or_else(|| "更新地址缺少主机名".to_string())?;
-  if !is_allowed_github_host(host) && !is_allowed_server_host(host) {
+  let loopback_server = is_allowed_http_loopback(&parsed) && is_allowed_server_host(host);
+  if !loopback_server && !is_allowed_release_asset_url(&parsed) {
     return Err(format!("不支持的更新源主机: {host}"));
   }
   Ok(parsed)
@@ -349,8 +387,8 @@ async fn fetch_text_with_status(
       .send()
       .await
       .map_err(|e| format!("检查更新网络请求失败: {e}"))?;
-    if resp.url().scheme() != "https" {
-      return Err("更新响应重定向到了非 HTTPS 地址".to_string());
+    if !is_allowed_update_fetch_url(resp.url()) {
+      return Err("更新响应重定向到了不受信任的地址".to_string());
     }
     let status = resp.status().as_u16();
     let body = resp
@@ -504,7 +542,7 @@ fn emit_progress(
 async fn download_to_updates_cache(
   app: &AppHandle,
   url: &str,
-  expected_sha256: Option<&str>,
+  expected_sha256: &str,
   filename: &str,
   user_agent: &str,
 ) -> Result<(std::path::PathBuf, u64), String> {
@@ -520,15 +558,16 @@ async fn download_to_updates_cache(
   std::fs::create_dir_all(&updates_dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
 
   let dest_path = updates_dir.join(filename);
-  let expected_hex = extract_sha256_digest(expected_sha256);
+  // SHA-256 is mandatory: refuse to download or reuse any update package
+  // without a valid expected hash (fail closed).
+  let expected_hex = extract_sha256_digest(Some(expected_sha256))
+    .ok_or_else(|| "更新包缺少有效的 SHA-256 校验值，已拒绝下载".to_string())?;
 
-  if let Some(ref want) = expected_hex {
-    if dest_path.is_file() {
-      if let Ok(actual) = compute_file_sha256_hex(&dest_path) {
-        if actual == *want {
-          let len = std::fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
-          return Ok((dest_path, len));
-        }
+  if dest_path.is_file() {
+    if let Ok(actual) = compute_file_sha256_hex(&dest_path) {
+      if actual == expected_hex {
+        let len = std::fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
+        return Ok((dest_path, len));
       }
     }
   }
@@ -545,8 +584,8 @@ async fn download_to_updates_cache(
     .await
     .map_err(|e| format!("下载更新包失败: {e}"))?;
 
-  if resp.url().scheme() != "https" {
-    return Err("下载响应重定向到了非 HTTPS 地址".to_string());
+  if !is_allowed_release_asset_url(resp.url()) {
+    return Err("下载响应重定向到了不受信任的地址".to_string());
   }
   if !resp.status().is_success() {
     return Err(format!("下载更新包失败（HTTP {}）", resp.status().as_u16()));
@@ -596,11 +635,9 @@ async fn download_to_updates_cache(
   );
 
   let actual_hex = format!("{:x}", hasher.finalize());
-  if let Some(want) = expected_hex {
-    if actual_hex != want {
-      let _ = std::fs::remove_file(&part_path);
-      return Err("更新包 SHA-256 校验失败，请重试".to_string());
-    }
+  if actual_hex != expected_hex {
+    let _ = std::fs::remove_file(&part_path);
+    return Err("更新包 SHA-256 校验失败，请重试".to_string());
   }
 
   if dest_path.exists() {
@@ -897,19 +934,32 @@ pub async fn download_and_install_update(
   req: InstallUpdateRequest,
 ) -> Result<InstallUpdateOutcome, String> {
   let validated_url = validate_download_url(&req.download_url)?;
-  let _guard = UpdateLockGuard::try_acquire()?;
   let current_version = app.package_info().version.to_string();
+  // Downgrade protection at install time, not only in the check path: the
+  // requested version must be strictly newer than the running version.
+  if !is_newer_version(&current_version, &req.version) {
+    return Err(format!(
+      "拒绝安装非新版本更新（当前 {current_version}，请求 {}）",
+      clean_version(&req.version)
+    ));
+  }
+  // SHA-256 is mandatory before executing or handing off any downloaded
+  // update on Windows, macOS and Android. iOS only opens the download
+  // page in Safari and never executes the package, so it is exempt.
+  #[cfg(not(target_os = "ios"))]
+  let expected_sha256 = extract_sha256_digest(req.sha256.as_deref())
+    .ok_or_else(|| "更新包缺少有效的 SHA-256 校验值，已拒绝安装".to_string())?;
+  let _guard = UpdateLockGuard::try_acquire()?;
   let user_agent = format!("Growit Prime/{current_version}");
   let fallback_name = default_filename_for_platform(&req.version, validated_url.as_str());
   let filename = sanitize_filename(req.filename.as_deref(), &fallback_name);
 
   #[cfg(target_os = "android")]
   {
-    let sha = extract_sha256_digest(req.sha256.as_deref());
     let res = crate::platform::mobile::download_and_install_apk(
       app,
       validated_url.as_str(),
-      sha.as_deref(),
+      Some(&expected_sha256),
       &filename,
       &user_agent,
     )
@@ -935,7 +985,7 @@ pub async fn download_and_install_update(
     let (dest_path, downloaded) = match download_to_updates_cache(
       app,
       validated_url.as_str(),
-      req.sha256.as_deref(),
+      &expected_sha256,
       &filename,
       &user_agent,
     )
@@ -1564,6 +1614,43 @@ pub async fn fetch_special_thanks(force: bool) -> Result<SpecialThanksInfo, Stri
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn download_url_restricted_to_own_repo_release_assets() {
+    assert!(validate_download_url(
+      "https://github.com/sourovyt/Growit-Prime/releases/download/v0.2.0/GrowitPrime_0.2.0_x64-setup.exe"
+    )
+    .is_ok());
+    assert!(validate_download_url(
+      "https://release-assets.githubusercontent.com/github-production-release-asset/1/abc?sig=x"
+    )
+    .is_ok());
+    assert!(validate_download_url(
+      "https://objects.githubusercontent.com/github-production-release-asset/1/abc"
+    )
+    .is_ok());
+    // Other repos, other github subdomains and plain HTTP are rejected.
+    assert!(validate_download_url(
+      "https://github.com/other/repo/releases/download/v1/x.exe"
+    )
+    .is_err());
+    assert!(validate_download_url("https://api.github.com/repos/sourovyt/Growit-Prime/x").is_err());
+    assert!(validate_download_url("https://raw.githubusercontent.com/sourovyt/Growit-Prime/main/x").is_err());
+    assert!(validate_download_url("https://sourovyt.github.io/x.exe").is_err());
+    assert!(validate_download_url(
+      "http://github.com/sourovyt/Growit-Prime/releases/download/v0.2.0/x.exe"
+    )
+    .is_err());
+  }
+
+  #[test]
+  fn install_version_must_be_newer() {
+    assert!(is_newer_version("0.1.2", "0.1.3"));
+    assert!(is_newer_version("0.1.2", "v0.2.0"));
+    assert!(!is_newer_version("0.1.2", "0.1.2"));
+    assert!(!is_newer_version("0.1.2", "0.1.1"));
+    assert!(!is_newer_version("1.0.0", "0.9.9"));
+  }
 
   #[test]
   fn parse_special_thanks_and_qq_avatar_fallback() {

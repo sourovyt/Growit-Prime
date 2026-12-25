@@ -1141,7 +1141,7 @@ impl SessionManager {
       register_approval_waiter, set_chat_desktop_session_allow, summarize_tool_call,
       DesktopControlProgress, DesktopToolRisk,
     };
-    use crate::storage::{ComputerUseApprovalMode, DirectApprovalOption};
+    use crate::storage::DirectApprovalOption;
 
     let actions = parse_desktop_action_blocks(raw_reply);
     if actions.is_empty() {
@@ -1225,20 +1225,16 @@ impl SessionManager {
       let risk = classify_tool_risk(&act.tool, &act.args);
       let summary = summarize_tool_call(&act.tool, &act.args);
       let (allow_gui, allow_high_risk) = get_chat_desktop_session_allows(chat_key);
-      let global_auto = self.auto_approve.load(Ordering::SeqCst)
-        && !Self::is_catastrophic_desktop_command(&act.tool, &act.args);
-      let need_approval = if global_auto {
-        false
-      } else {
-        match (cu_settings.approval_mode, risk) {
-          (_, DesktopToolRisk::ReadOnly) => false,
-          (ComputerUseApprovalMode::AutoAll, _) => false,
-          (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::Gui) => false,
-          (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::HighRisk) => !allow_high_risk,
-          (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::Gui) => !allow_gui,
-          (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::HighRisk) => !allow_high_risk,
-        }
-      };
+      // Approval follows the Computer Use approval mode only. The global
+      // protocol auto-approve flag must not silently override AlwaysAsk
+      // (or the sensitive-read policy) for desktop tools.
+      let need_approval = crate::desktop_tools::desktop_action_needs_approval(
+        cu_settings.approval_mode,
+        risk,
+        false,
+        allow_gui,
+        allow_high_risk,
+      ) || Self::is_catastrophic_desktop_command(&act.tool, &act.args);
 
       let _ = app.emit(
         "desktop-control-progress",
@@ -1816,6 +1812,14 @@ impl SessionManager {
     }
   }
 
+  /// Handle a desktop action originating from an account webview.
+  ///
+  /// SECURITY: there is deliberately no `approved` parameter. Anything a
+  /// web page can send (navigation URL, injected bridge JS, model output)
+  /// is untrusted and can never assert user approval. Actions are treated
+  /// as unapproved; when the Computer Use approval mode requires
+  /// confirmation, the user is asked through a native OS dialog that page
+  /// JS cannot forge or click.
   #[cfg(desktop)]
   pub(super) async fn handle_desktop_webview_action(
     self: &Arc<Self>,
@@ -1824,16 +1828,17 @@ impl SessionManager {
     webview_label: String,
     request_id: String,
     raw_json: String,
-    approved_by_user: bool,
   ) {
     use crate::desktop_tools::{
-      classify_tool_risk, is_emergency_stopped,
-      parse_desktop_action_json, summarize_tool_call, DesktopControlProgress, DesktopToolRisk,
+      classify_tool_risk, desktop_action_needs_approval, is_emergency_stopped,
+      parse_desktop_action_json, summarize_tool_call, try_acquire_native_approval,
+      DesktopControlProgress,
     };
-    use crate::storage::ComputerUseApprovalMode;
 
     let actions = parse_desktop_action_json(&raw_json);
-    let mut needs_approval = false;
+    // Approval is handled natively above the page; the in-page card is
+    // never asked to confirm, so needsApproval stays false.
+    let needs_approval = false;
     let (res_ok, host_label, summary_text) = if actions.is_empty() {
       (false, "本机".to_string(), "未解析到有效的 growit-prime-desktop 指令".to_string())
     } else if is_emergency_stopped() {
@@ -1859,32 +1864,85 @@ impl SessionManager {
           "尚未开启「电脑控制」开关（请在 内置大脑 → 电脑控制 中开启）".to_string(),
         )
       } else {
-        let global_auto_enabled = self.auto_approve.load(Ordering::SeqCst);
+        // Webview-originated actions are always unapproved. Sensitive
+        // tools (shell, file read/write/list, clipboard read, screenshot,
+        // UI tree, mouse/keyboard per mode) require native confirmation
+        // unless the user explicitly chose AutoAll with Computer Use on.
         let mut need_confirm_labels: Vec<String> = Vec::new();
         for act in &actions {
           let risk = classify_tool_risk(&act.tool, &act.args);
-          let auto_pass = global_auto_enabled
-            && !Self::is_catastrophic_desktop_command(&act.tool, &act.args);
-          let must_ask = !approved_by_user
-            && !auto_pass
-            && match (cu_settings.approval_mode, risk) {
-              (_, DesktopToolRisk::ReadOnly) => false,
-              (ComputerUseApprovalMode::AutoAll, _) => false,
-              (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::Gui) => false,
-              (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::HighRisk) => true,
-              (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::Gui) => true,
-              (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::HighRisk) => true,
+          if desktop_action_needs_approval(
+            cu_settings.approval_mode,
+            risk,
+            false,
+            false,
+            false,
+          ) || Self::is_catastrophic_desktop_command(&act.tool, &act.args)
+          {
+            // Show the full shell command / file path in the native
+            // dialog so the user approves exactly what will run.
+            let detail = match act.tool.as_str() {
+              "desktop_shell" => act
+                .args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(|cmd| {
+                  format!(
+                    "执行终端命令：\n{}",
+                    cmd.chars().take(1000).collect::<String>()
+                  )
+                })
+                .unwrap_or_else(|| summarize_tool_call(&act.tool, &act.args)),
+              _ => summarize_tool_call(&act.tool, &act.args),
             };
-          if must_ask {
-            need_confirm_labels.push(summarize_tool_call(&act.tool, &act.args));
+            need_confirm_labels.push(detail);
           }
         }
-        if !need_confirm_labels.is_empty() {
-          needs_approval = true;
+        let native_approved = if need_confirm_labels.is_empty() {
+          true
+        } else if let Some(_approval_guard) = try_acquire_native_approval() {
+          // One native dialog at a time; concurrent page-triggered
+          // requests are denied rather than queued (dialog-fatigue DoS).
+          use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+          #[allow(unused_mut)]
+          let mut message = format!(
+            "网页中的 AI 请求在你的电脑上执行以下操作：\n\n{}\n\n仅当这是你期望的操作时才允许。拒绝不会执行任何操作。",
+            need_confirm_labels.join("\n\n")
+          );
+          // GTK message dialogs treat the text as a printf format.
+          #[cfg(target_os = "linux")]
+          {
+            message = message.replace('%', "%%");
+          }
+          let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+          app
+            .dialog()
+            .message(message)
+            .title("Growit Prime 电脑控制授权")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+              "允许执行".to_string(),
+              "拒绝".to_string(),
+            ))
+            .show(move |allowed| {
+              let _ = tx.send(allowed);
+            });
+          // Default-deny on timeout or dialog failure.
+          matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(300), rx).await,
+            Ok(Ok(true))
+          )
+        } else {
+          false
+        };
+        if !native_approved {
           (
             false,
             "本机".to_string(),
-            format!("需用户点击「允许执行」确认：{}", need_confirm_labels.join("；")),
+            format!(
+              "用户未批准（或已有授权弹窗待处理），已拒绝执行：{}",
+              need_confirm_labels.join("；")
+            ),
           )
         } else {
           let mut parts = Vec::new();

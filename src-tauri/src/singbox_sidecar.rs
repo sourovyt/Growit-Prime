@@ -2565,7 +2565,7 @@ mod desktop_runtime {
     let seq = CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = dir.join(format!("sing-box-check-{seq}.json"));
     let bytes = serde_json::to_vec(&cfg).map_err(|e| format!("序列化校验配置失败: {e}"))?;
-    std::fs::write(&tmp_path, bytes).map_err(|e| format!("写入校验配置失败: {e}"))?;
+    crate::private_file::write_private_file(&tmp_path, &bytes).map_err(|e| format!("写入校验配置失败: {e}"))?;
     let res = check_singbox_config(bin, &tmp_path);
     let _ = std::fs::remove_file(&tmp_path);
     res
@@ -2954,7 +2954,7 @@ mod desktop_runtime {
       let cfg_path = rt_dir.join(format!("sing-box-runtime-{seq}.json"));
       let cfg_bytes =
         serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化 sing-box 配置失败: {e}"))?;
-      std::fs::write(&cfg_path, cfg_bytes)
+      crate::private_file::write_private_file(&cfg_path, &cfg_bytes)
         .map_err(|e| format!("写入 sing-box 配置失败: {e}"))?;
 
       let mut child = match spawn_singbox_process(&bin, &cfg_path) {
@@ -3080,7 +3080,7 @@ mod desktop_runtime {
     let cfg_path = runtime_dir(app)?.join(format!("sing-box-chain-test-{seq}.json"));
     let cfg_bytes =
       serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化链式测速配置失败: {e}"))?;
-    std::fs::write(&cfg_path, cfg_bytes)
+    crate::private_file::write_private_file(&cfg_path, &cfg_bytes)
       .map_err(|e| format!("写入链式测速配置失败: {e}"))?;
 
     let mut child = match spawn_singbox_process(&bin, &cfg_path) {
@@ -3146,7 +3146,7 @@ mod desktop_runtime {
     let cfg_path = rt_dir.join(format!("sing-box-node-test-{seq}.json"));
     let cfg_bytes =
       serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化节点测速配置失败: {e}"))?;
-    std::fs::write(&cfg_path, cfg_bytes)
+    crate::private_file::write_private_file(&cfg_path, &cfg_bytes)
       .map_err(|e| format!("写入节点测速配置失败: {e}"))?;
 
     let mut child = match spawn_singbox_process(&bin, &cfg_path) {
@@ -3225,7 +3225,7 @@ mod desktop_runtime {
     let cfg_path = rt_dir.join(format!("sing-box-test-{seq}.json"));
     let cfg_bytes =
       serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化测速配置失败: {e}"))?;
-    std::fs::write(&cfg_path, cfg_bytes)
+    crate::private_file::write_private_file(&cfg_path, &cfg_bytes)
       .map_err(|e| format!("写入测速配置失败: {e}"))?;
 
     let mut child = match spawn_singbox_process(bin, &cfg_path) {

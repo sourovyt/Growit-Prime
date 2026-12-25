@@ -12,6 +12,7 @@ mod mcp_bridge;
 mod note_agent;
 mod observability;
 mod platform;
+mod private_file;
 mod protocol_client;
 mod protocol_cue;
 mod protocol_dot;

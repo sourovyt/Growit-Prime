@@ -847,8 +847,12 @@ impl SessionManager {
           .filter(|s| !s.is_empty())
           .is_some_and(|hid| hid != local_dev_id);
 
-        if ext.kind == ExternalAgentKind::LocalCli && !remote_hosted && !include_full_config {
-          // 默认不同步本机 CLI 命令；仅在开启「全量备份 / 恢复」总开关时恢复
+        if ext.kind == ExternalAgentKind::LocalCli && !remote_hosted {
+          // Security: never import a local CLI command from a sync bundle,
+          // even in full-config restore. Whoever can write to the sync
+          // store could otherwise plant a command that runs on this
+          // device. The user re-adds local CLI agents manually here.
+          // Remote-hosted references keep no command (stripped below).
           continue;
         }
 
@@ -877,7 +881,8 @@ impl SessionManager {
             created_at_ms: ext.created_at_ms,
             provider_preset: ext.provider_preset.trim().chars().take(40).collect(),
             supports_vision: ext.supports_vision,
-            enable_computer_use: ext.enable_computer_use,
+            // Imported agents must not arrive with Computer Use armed.
+            enable_computer_use: false,
             host_device_id: ext.host_device_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             host_device_name: ext
               .host_device_name
@@ -897,7 +902,8 @@ impl SessionManager {
             ext.workdir.as_deref(),
             &ext.provider_preset,
             ext.supports_vision,
-            ext.enable_computer_use,
+            // Imported agents must not arrive with Computer Use armed.
+            false,
             Some(ext.created_at_ms),
           ) else {
             continue;
@@ -946,10 +952,8 @@ impl SessionManager {
               existing.model = validated.model;
               changed_ext = true;
             }
-            if existing.enable_computer_use != validated.enable_computer_use {
-              existing.enable_computer_use = validated.enable_computer_use;
-              changed_ext = true;
-            }
+            // Deliberately do not sync enable_computer_use: that flag is
+            // a local decision on this device only.
             if changed_ext {
               merged_external_agents += 1;
             }
@@ -1147,6 +1151,17 @@ impl SessionManager {
       }
 
       if include_full_config {
+        // Security: a sync bundle is data from a store another party may
+        // be able to write to. Imported full config must never silently
+        // arm remote execution on this device, so every dangerous flag
+        // below is forced off (and its token/secret cleared) on import:
+        // Computer Use and remote control, MCP stdio/HTTP servers, the
+        // local MCP server and gateway, IM channels and their sender
+        // whitelists, the browser bridge, the relay proxy, auto_approve
+        // and AI note access. The harmless parts (names, URLs, commands,
+        // ports) are kept so the user can review them in Settings and
+        // re-enable each one manually on this device. Note this also
+        // means a later auto full-config sync will disarm them again.
         if let Some(app_cfg) = payload.app_config {
           if let Some(mut cu) = app_cfg.computer_use {
             cu.local_brain_agent_id = cu
@@ -1156,10 +1171,22 @@ impl SessionManager {
             cu.local_brain_agent_keys =
               crate::storage::normalize_local_brain_agent_keys(&cu.local_brain_agent_keys);
             cu.max_steps = cu.max_steps.clamp(1, 30);
+            cu.enabled = false;
+            cu.approval_mode = crate::storage::ComputerUseApprovalMode::AlwaysAsk;
+            cu.allow_remote_control = false;
+            // An imported empty/short blocklist must not drop the
+            // built-in password-manager protections.
+            for blocked in crate::storage::default_computer_use_blocklist() {
+              if !cu.app_blocklist.contains(&blocked) {
+                cu.app_blocklist.push(blocked);
+              }
+            }
             locked.store.settings.computer_use = cu;
             restored_app_config = true;
           }
-          for srv in app_cfg.mcp_servers {
+          for mut srv in app_cfg.mcp_servers {
+            srv.enabled = false;
+            srv.bearer_token.clear();
             let clean_id = srv.id.trim().to_string();
             let clean_name = srv.name.trim().to_string();
             if clean_id.is_empty() || clean_name.is_empty() {
@@ -1183,6 +1210,8 @@ impl SessionManager {
             if lmcp.port < 1024 {
               lmcp.port = crate::storage::default_local_mcp_port();
             }
+            lmcp.enabled = false;
+            lmcp.token.clear();
             locked.store.settings.local_mcp = lmcp;
             restored_app_config = true;
           }
@@ -1190,13 +1219,24 @@ impl SessionManager {
             if gw.port < 1024 {
               gw.port = crate::storage::default_local_gateway_port();
             }
+            gw.enabled = false;
+            gw.allow_lan = false;
+            gw.api_key.clear();
+            for pool in &mut gw.pools {
+              pool.enabled = false;
+            }
             locked.store.settings.local_gateway = gw;
             restored_app_config = true;
           }
-          for ch in app_cfg.im_channels {
+          for mut ch in app_cfg.im_channels {
             if ch.id.trim().is_empty() {
               continue;
             }
+            ch.enabled = false;
+            ch.allow_all_senders = false;
+            ch.allowed_senders.clear();
+            ch.wechat_bot_token.clear();
+            ch.qq_client_secret.clear();
             if let Some(existing) = locked
               .store
               .settings
@@ -1215,10 +1255,14 @@ impl SessionManager {
               bb.port = 19731;
             }
             bb.max_agent_steps = bb.max_agent_steps.clamp(1, 30);
+            bb.enabled = false;
+            bb.token.clear();
+            bb.require_approval_for_sensitive = true;
             locked.store.settings.browser_bridge = bb;
             restored_app_config = true;
           }
-          if let Some(rp) = app_cfg.relay_proxy {
+          if let Some(mut rp) = app_cfg.relay_proxy {
+            rp.enabled = false;
             locked.store.settings.relay_proxy = rp;
             restored_app_config = true;
           }
@@ -1236,8 +1280,9 @@ impl SessionManager {
             if let Some(v) = prefs.ui_zoom_percent {
               s.ui_zoom_percent = v.clamp(70, 150);
             }
-            if let Some(v) = prefs.auto_approve {
-              s.auto_approve = v;
+            if prefs.auto_approve.is_some() {
+              // Never import auto-approval; it is a local decision.
+              s.auto_approve = false;
             }
             if let Some(v) = prefs.isolate_same_proxy_keep_alive {
               s.isolate_same_proxy_keep_alive = v;
@@ -1269,8 +1314,8 @@ impl SessionManager {
             if let Some(v) = prefs.notify_only_when_background {
               s.notify_only_when_background = v;
             }
-            if let Some(v) = prefs.ai_note_access_enabled {
-              s.ai_note_access_enabled = v;
+            if prefs.ai_note_access_enabled.is_some() {
+              s.ai_note_access_enabled = false;
             }
             if let Some(v) = prefs.translation_engine.filter(|e| matches!(e.as_str(), "free" | "muse_side_chat" | "brain")) {
               s.translation_engine = v;
@@ -1713,7 +1758,7 @@ impl SessionManager {
     let _ = self.stop_lan_sync_share(app).await;
 
     let pass = match passphrase.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-      Some(p) => crate::sync_bundle::validate_sync_passphrase(p)?,
+      Some(p) => crate::sync_bundle::validate_new_sync_passphrase(p)?,
       None => crate::sync_bundle::generate_lan_pin(),
     };
 
@@ -1947,7 +1992,10 @@ impl SessionManager {
     include_full_config: bool,
   ) -> Result<crate::sync_bundle::CloudSyncPushResult, String> {
     crate::sync_bundle::validate_cloud_sync_request_config(&cfg, false)?;
-    let _ = crate::sync_bundle::validate_sync_passphrase(&passphrase)?;
+    // Pushing creates a new encrypted bundle, so the 12 character
+    // minimum applies. Pulling below keeps the legacy minimum so old
+    // bundles can still be decrypted and imported.
+    let _ = crate::sync_bundle::validate_new_sync_passphrase(&passphrase)?;
     let _guard = self.webdav_sync_lock.lock().await;
     if cfg.provider == CloudSyncProvider::SelfHosted {
       self
@@ -2027,6 +2075,37 @@ impl SessionManager {
   pub async fn update_cloud_sync_config(
     self: &Arc<Self>,
     app: &AppHandle,
+    cfg: crate::sync_bundle::CloudSyncRequestConfig,
+    sync_passphrase: &str,
+    auto_sync_enabled: bool,
+    auto_pull_on_startup: bool,
+    auto_push_on_auth: bool,
+    auto_pull_on_resume: bool,
+    auto_push_interval_mins: u16,
+    auto_include_proxy: bool,
+    auto_include_full_config: Option<bool>,
+  ) -> Result<ManagerSnapshot, String> {
+    self
+      .update_cloud_sync_config_inner(
+        app,
+        cfg,
+        sync_passphrase,
+        auto_sync_enabled,
+        auto_pull_on_startup,
+        auto_push_on_auth,
+        auto_pull_on_resume,
+        auto_push_interval_mins,
+        auto_include_proxy,
+        auto_include_full_config,
+        false,
+      )
+      .await
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  async fn update_cloud_sync_config_inner(
+    self: &Arc<Self>,
+    app: &AppHandle,
     mut cfg: crate::sync_bundle::CloudSyncRequestConfig,
     sync_passphrase: &str,
     auto_sync_enabled: bool,
@@ -2036,6 +2115,7 @@ impl SessionManager {
     auto_push_interval_mins: u16,
     auto_include_proxy: bool,
     auto_include_full_config: Option<bool>,
+    allow_legacy_passphrase: bool,
   ) -> Result<ManagerSnapshot, String> {
     let official_acct = {
       let locked = self.inner.lock().await;
@@ -2057,7 +2137,19 @@ impl SessionManager {
     }
     if auto_sync_enabled {
       crate::sync_bundle::validate_cloud_sync_request_config(&cfg, false)?;
-      let _ = crate::sync_bundle::validate_sync_passphrase(sync_passphrase)?;
+      // A newly chosen passphrase must be at least 12 characters. The
+      // already stored one may stay short for now (decrypting old data
+      // still works; creating new bundles will ask for a longer one),
+      // and legacy config-code import is allowed for compatibility.
+      let stored_passphrase = {
+        let locked = self.inner.lock().await;
+        locked.store.settings.webdav.sync_passphrase.clone()
+      };
+      if allow_legacy_passphrase || sync_passphrase == stored_passphrase {
+        let _ = crate::sync_bundle::validate_sync_passphrase(sync_passphrase)?;
+      } else {
+        let _ = crate::sync_bundle::validate_new_sync_passphrase(sync_passphrase)?;
+      }
     }
     let clean_file = crate::sync_bundle::normalize_cloud_filename(cfg.filename.as_deref());
     let clean_slot = crate::sync_bundle::normalize_cloud_slot_id(&cfg.slot_id)
@@ -2136,18 +2228,24 @@ impl SessionManager {
     auto_push_interval_mins: u16,
     auto_include_proxy: bool,
   ) -> Result<crate::sync_bundle::CloudSyncConfigQrResult, String> {
+    // Security: the config QR/link carries only the server URL, username
+    // and non-secret options. Password, auth token and sync passphrase
+    // are never embedded (encode also strips them as a second guard);
+    // the user types them manually on the other device. The passphrase
+    // argument is accepted for API compatibility and ignored.
+    let _ = sync_passphrase;
     let payload = crate::sync_bundle::CloudSyncSharePayload {
       v: 1,
       provider: cfg.provider,
       url: cfg.url.trim().to_string(),
       username: cfg.username.trim().to_string(),
-      password: cfg.password,
+      password: String::new(),
       filename: crate::sync_bundle::normalize_cloud_filename(cfg.filename.as_deref()),
       auth_header_name: cfg.auth_header_name.trim().to_string(),
-      auth_token: cfg.auth_token.trim().to_string(),
+      auth_token: String::new(),
       gist_id: cfg.gist_id.trim().to_string(),
       slot_id: crate::sync_bundle::normalize_cloud_slot_id(&cfg.slot_id)?,
-      sync_passphrase,
+      sync_passphrase: String::new(),
       auto_sync_enabled,
       auto_pull_on_startup,
       auto_push_on_auth,
@@ -2165,33 +2263,97 @@ impl SessionManager {
     raw_uri: String,
     pull_now: bool,
   ) -> Result<ManagerSnapshot, String> {
-    let payload = crate::sync_bundle::decode_cloud_sync_config_uri(&raw_uri)?;
+    let mut payload = crate::sync_bundle::decode_cloud_sync_config_uri(&raw_uri)?;
+    let legacy_secrets = payload.has_legacy_secrets();
+
+    // New codes carry no secrets. Reuse secrets already stored on this
+    // device only when they belong to the same provider, server and
+    // username, so an imported code can never make this device send an
+    // existing token to a different server.
+    if !legacy_secrets {
+      let stored = {
+        let locked = self.inner.lock().await;
+        locked.store.settings.webdav.clone()
+      };
+      let same_target = stored.provider == payload.provider
+        && stored.url.trim().trim_end_matches('/')
+          == payload.url.trim().trim_end_matches('/')
+        && stored.username.trim() == payload.username.trim();
+      if same_target {
+        if payload.password.is_empty() {
+          payload.password = stored.password.clone();
+        }
+        if payload.auth_token.is_empty() {
+          payload.auth_token = stored.auth_token.clone();
+        }
+        if payload.sync_passphrase.is_empty() {
+          payload.sync_passphrase = stored.sync_passphrase.clone();
+        }
+      }
+      // An already signed-in official/self-hosted account on this device
+      // can supply its token for the same server origin.
+      if payload.provider == CloudSyncProvider::SelfHosted && payload.auth_token.is_empty() {
+        let acct = {
+          let locked = self.inner.lock().await;
+          locked.store.cloud_account.clone()
+        };
+        if acct.is_logged_in()
+          && crate::self_hosted_sync::same_server_origin(&payload.url, &acct.server_url)
+        {
+          payload.auth_token = acct.access_token.clone();
+          if payload.username.trim().is_empty() {
+            payload.username = acct.username.clone();
+          }
+        }
+      }
+    }
+
+    let needs_token = matches!(
+      payload.provider,
+      CloudSyncProvider::Http
+        | CloudSyncProvider::Cloudflare
+        | CloudSyncProvider::GithubGist
+        | CloudSyncProvider::SelfHosted
+    );
+    let secrets_complete = !payload.sync_passphrase.trim().is_empty()
+      && (!needs_token || !payload.auth_token.trim().is_empty());
+
     let req_cfg = crate::sync_bundle::CloudSyncRequestConfig {
       provider: payload.provider,
-      url: payload.url,
-      username: payload.username,
-      password: payload.password,
-      filename: Some(payload.filename),
-      auth_header_name: payload.auth_header_name,
-      auth_token: payload.auth_token,
-      gist_id: payload.gist_id,
-      slot_id: payload.slot_id,
+      url: payload.url.clone(),
+      username: payload.username.clone(),
+      password: payload.password.clone(),
+      filename: Some(payload.filename.clone()),
+      auth_header_name: payload.auth_header_name.clone(),
+      auth_token: payload.auth_token.clone(),
+      gist_id: payload.gist_id.clone(),
+      slot_id: payload.slot_id.clone(),
       sync_realtime_enabled: payload.sync_realtime_enabled,
     };
+    // Do not arm auto sync until the user has entered the secrets here.
     let snap = self
-      .update_cloud_sync_config(
+      .update_cloud_sync_config_inner(
         app,
         req_cfg.clone(),
         &payload.sync_passphrase,
-        payload.auto_sync_enabled,
+        payload.auto_sync_enabled && secrets_complete,
         payload.auto_pull_on_startup,
         payload.auto_push_on_auth,
         payload.auto_pull_on_resume,
         payload.auto_push_interval_mins,
         payload.auto_include_proxy,
         None,
+        legacy_secrets,
       )
       .await?;
+
+    if !secrets_complete {
+      let note = "已导入服务地址与用户名。配置码不包含密码、令牌或同步口令，请在本页手动填写后保存并开启同步。".to_string();
+      let _ = self
+        .persist_cloud_sync_config(app, &req_cfg, None, None, None, Some(&note))
+        .await;
+      return Ok(self.get_snapshot().await);
+    }
 
     if pull_now
       && crate::sync_bundle::validate_cloud_sync_request_config(&req_cfg, true).is_ok()
@@ -2203,17 +2365,33 @@ impl SessionManager {
       match self
         .pull_cloud_sync(
           app,
-          req_cfg,
-          payload.sync_passphrase,
+          req_cfg.clone(),
+          payload.sync_passphrase.clone(),
           payload.auto_include_proxy,
           auto_full,
         )
         .await
       {
-        Ok(res) => return Ok(res.snapshot),
+        Ok(res) => {
+          if legacy_secrets {
+            let note = "警告：这是旧版配置码，内含明文密码、令牌或同步口令。导入已完成，请勿再分享旧码，并在源设备重新生成新配置码。".to_string();
+            let _ = self
+              .persist_cloud_sync_config(app, &req_cfg, None, None, None, Some(&note))
+              .await;
+            return Ok(self.get_snapshot().await);
+          }
+          return Ok(res.snapshot);
+        }
         Err(err) if err.contains("404") || err.contains("尚无") => return Ok(snap),
         Err(err) => return Err(err),
       }
+    }
+    if legacy_secrets {
+      let note = "警告：这是旧版配置码，内含明文密码、令牌或同步口令。导入已完成，请勿再分享旧码，并在源设备重新生成新配置码。".to_string();
+      let _ = self
+        .persist_cloud_sync_config(app, &req_cfg, None, None, None, Some(&note))
+        .await;
+      return Ok(self.get_snapshot().await);
     }
     Ok(snap)
   }
@@ -3938,7 +4116,11 @@ impl SessionManager {
     is_register: bool,
     sync_realtime_enabled: bool,
   ) -> Result<ManagerSnapshot, String> {
-    let _ = crate::sync_bundle::validate_sync_passphrase(&sync_passphrase)?;
+    if is_register {
+      let _ = crate::sync_bundle::validate_new_sync_passphrase(&sync_passphrase)?;
+    } else {
+      let _ = crate::sync_bundle::validate_sync_passphrase(&sync_passphrase)?;
+    }
     let initial_dev_id = {
       let mut locked = self.inner.lock().await;
       let prev = locked.store.settings.webdav.sync_device_id.clone();

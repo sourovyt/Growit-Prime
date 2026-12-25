@@ -944,6 +944,8 @@ export interface CloudSyncPushResult {
 export interface CloudSyncConfigQrResult {
   configUri: string;
   qrSvg: string;
+  includesSecrets?: boolean;
+  message?: string;
 }
 
 export interface WebDavTestResult {

@@ -715,7 +715,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         thread(name = "maam-update-fetch") {
             var conn: HttpURLConnection? = null
             try {
-                conn = openHttpConnection(args.url, args.userAgent, args.accept, 20_000)
+                conn = openHttpConnection(args.url, args.userAgent, args.accept, 20_000, allowGithubApi = true)
                 val status = conn.responseCode
                 val stream = if (status in 200..299) conn.inputStream else conn.errorStream
                 val body = if (stream != null) {
@@ -846,13 +846,18 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             val updatesDir = File(activity.cacheDir, "updates").apply { mkdirs() }
             val targetFile = File(updatesDir, safeName)
             val partFile = File(updatesDir, "$safeName.part")
-            val expectedSha = args.sha256?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            // SHA-256 is mandatory: refuse to download or install any APK
+            // without a valid expected hash (fail closed).
+            val expectedSha = args.sha256?.trim()?.lowercase()
+                ?.removePrefix("sha256:")
+                ?.takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
 
             try {
-                val canReuse = targetFile.exists() && targetFile.length() > 0L && (
-                    (expectedSha != null && computeSha256Hex(targetFile) == expectedSha) ||
-                        (expectedSha == null && lastDownloadedUrl == args.url && lastDownloadedPath == targetFile.absolutePath)
-                )
+                if (expectedSha == null) {
+                    throw IllegalStateException(AccountSessionLanguage.text("安装包缺少有效的 SHA-256 校验值，已拒绝安装", "Installer is missing a valid SHA-256 checksum. Refusing to install."))
+                }
+                val canReuse = targetFile.exists() && targetFile.length() > 0L &&
+                    computeSha256Hex(targetFile) == expectedSha
 
                 if (!canReuse) {
                     AccountSessionCoordinator.emitUpdateProgress(
@@ -862,7 +867,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                         percent = 0,
                         message = AccountSessionLanguage.text("正在连接下载服务器...", "Connecting to download server…"),
                     )
-                    conn = openHttpConnection(args.url, args.userAgent, null, 60_000)
+                    conn = openHttpConnection(args.url, args.userAgent, null, 60_000, allowGithubApi = false)
                     val status = conn.responseCode
                     if (status !in 200..299) {
                         throw IllegalStateException(AccountSessionLanguage.text("下载更新包失败（HTTP $status）", "Failed to download update (HTTP $status)"))
@@ -911,7 +916,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                         message = AccountSessionLanguage.text("正在校验安装包完整性...", "Verifying installer integrity…"),
                     )
                     val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                    if (expectedSha != null && actualSha != expectedSha) {
+                    if (actualSha != expectedSha) {
                         partFile.delete()
                         throw IllegalStateException(AccountSessionLanguage.text("安装包 SHA-256 校验失败，请重试", "Installer SHA-256 verification failed. Please retry."))
                     }
@@ -1012,15 +1017,35 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    // Update traffic is restricted to this repo's GitHub release assets:
+    // github.com URLs must point into sourovyt/Growit-Prime releases, the
+    // only other allowed hosts are the GitHub release-asset CDN hosts that
+    // github.com redirects to, plus api.github.com for this repo when
+    // allowGithubApi is set (metadata fetch only, never the APK itself).
+    private fun isAllowedUpdateUrl(url: URL, allowGithubApi: Boolean): Boolean {
+        if (!url.protocol.equals("https", ignoreCase = true)) {
+            return false
+        }
+        val host = (url.host ?: "").lowercase()
+        val path = (url.path ?: "").lowercase()
+        return when (host) {
+            "github.com" -> path.startsWith("/sourovyt/growit-prime/releases/download/")
+            "objects.githubusercontent.com", "release-assets.githubusercontent.com" -> true
+            "api.github.com" -> allowGithubApi && path.startsWith("/repos/sourovyt/growit-prime/")
+            else -> false
+        }
+    }
+
     private fun openHttpConnection(
         rawUrl: String,
         userAgent: String,
         accept: String?,
         readTimeoutMs: Int,
+        allowGithubApi: Boolean,
     ): HttpURLConnection {
         var currentUrl = URL(rawUrl)
-        if (!currentUrl.protocol.equals("https", ignoreCase = true)) {
-            throw IllegalArgumentException(AccountSessionLanguage.text("仅允许 HTTPS 更新地址", "Only HTTPS update URLs are allowed"))
+        if (!isAllowedUpdateUrl(currentUrl, allowGithubApi)) {
+            throw IllegalArgumentException(AccountSessionLanguage.text("仅允许本仓库 GitHub Release 的 HTTPS 更新地址", "Only HTTPS update URLs from this repo's GitHub releases are allowed"))
         }
         for (hop in 0 until 10) {
             val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
@@ -1047,8 +1072,8 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                     throw IllegalStateException(AccountSessionLanguage.text("重定向缺少 Location 头", "Redirect missing Location header"))
                 }
                 val nextUrl = URL(currentUrl, location)
-                if (!nextUrl.protocol.equals("https", ignoreCase = true)) {
-                    throw IllegalStateException(AccountSessionLanguage.text("重定向到非 HTTPS 地址已被拒绝", "Redirect to non-HTTPS URL rejected"))
+                if (!isAllowedUpdateUrl(nextUrl, allowGithubApi)) {
+                    throw IllegalStateException(AccountSessionLanguage.text("重定向到不受信任的地址已被拒绝", "Redirect to an untrusted URL was rejected"))
                 }
                 currentUrl = nextUrl
                 continue

@@ -2382,15 +2382,12 @@ pub fn save_oauth_credentials(
   creds: &DotOAuthCredentials,
 ) -> Result<(), String> {
   fs::create_dir_all(profile_dir).map_err(|e| format!("创建 Dot 凭据目录失败: {e}"))?;
+  crate::private_file::restrict_private_dir(profile_dir);
   let path = oauth_credentials_path(profile_dir);
   let tmp = profile_dir.join(format!("dot_oauth.{}.tmp", Uuid::new_v4().simple()));
   let json = serde_json::to_vec_pretty(creds).map_err(|e| format!("序列化 Dot 凭据失败: {e}"))?;
-  fs::write(&tmp, &json).map_err(|e| format!("写入 Dot 凭据失败: {e}"))?;
-  #[cfg(unix)]
-  {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-  }
+  crate::private_file::write_private_file(&tmp, &json)
+    .map_err(|e| format!("写入 Dot 凭据失败: {e}"))?;
   fs::rename(&tmp, &path).map_err(|e| {
     let _ = fs::remove_file(&tmp);
     format!("保存 Dot 凭据失败: {e}")

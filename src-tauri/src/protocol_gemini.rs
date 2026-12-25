@@ -199,12 +199,8 @@ fn save_persisted_rotated_1psidts(
   };
   let final_path = profile_dir.join(GEMINI_ROTATED_COOKIE_FILE);
   let tmp_path = profile_dir.join(format!("{GEMINI_ROTATED_COOKIE_FILE}.tmp"));
-  if std::fs::write(&tmp_path, serialized.as_bytes()).is_ok() {
-    #[cfg(unix)]
-    {
-      use std::os::unix::fs::PermissionsExt;
-      let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-    }
+  crate::private_file::restrict_private_dir(profile_dir);
+  if crate::private_file::write_private_file(&tmp_path, serialized.as_bytes()).is_ok() {
     let _ = std::fs::rename(&tmp_path, &final_path);
   }
 }
@@ -273,12 +269,8 @@ pub fn save_persisted_auth_user_for_psid(
     return;
   };
   let tmp_path = profile_dir.join(format!("{GEMINI_AUTH_USER_FILE}.tmp"));
-  if std::fs::write(&tmp_path, serialized.as_bytes()).is_ok() {
-    #[cfg(unix)]
-    {
-      use std::os::unix::fs::PermissionsExt;
-      let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-    }
+  crate::private_file::restrict_private_dir(profile_dir);
+  if crate::private_file::write_private_file(&tmp_path, serialized.as_bytes()).is_ok() {
     let _ = std::fs::rename(&tmp_path, &final_path);
   }
 }

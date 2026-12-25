@@ -1,4 +1,4 @@
-use crate::storage::ComputerUseSettings;
+use crate::storage::{ComputerUseApprovalMode, ComputerUseSettings};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -50,9 +50,80 @@ pub struct DesktopControlProgress {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesktopToolRisk {
+  /// No local data exposure and no local side effect (e.g. desktop_browser
+  /// fetch/search). Everything that reads local files, clipboard, screen or
+  /// UI tree is `HighRisk`, not `ReadOnly`: results are returned to the
+  /// model/page, so a "read" is an exfiltration channel.
   ReadOnly,
   Gui,
   HighRisk,
+}
+
+/// Single source of truth for whether a desktop tool call must be approved
+/// by the user in native UI before it runs.
+///
+/// `native_approved` may ONLY be set after a real native confirmation (OS
+/// dialog, manager approval card, mobile native dialog). It must never be
+/// derived from anything a web page can control (URL query, injected JS
+/// bridge arguments, model output). Webview-originated actions therefore
+/// always pass `native_approved = false` and rely on this decision plus a
+/// native prompt.
+///
+/// Policy: `ReadOnly` never asks; `AutoAll` (explicitly chosen by the user
+/// in native settings, with Computer Use enabled) never asks; `Gui` asks
+/// only in `AlwaysAsk`; `HighRisk` (shell, file read/write/list, clipboard
+/// read, screenshot, UI tree, send-file) asks in both `AutoGuiAskShell`
+/// and `AlwaysAsk`. Session allowances come from a previous native
+/// "allow for this session" choice in the manager approval card.
+pub fn desktop_action_needs_approval(
+  mode: ComputerUseApprovalMode,
+  risk: DesktopToolRisk,
+  native_approved: bool,
+  session_allow_gui: bool,
+  session_allow_high_risk: bool,
+) -> bool {
+  if native_approved {
+    return false;
+  }
+  match (mode, risk) {
+    (_, DesktopToolRisk::ReadOnly) => false,
+    (ComputerUseApprovalMode::AutoAll, _) => false,
+    (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::Gui) => false,
+    (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::HighRisk) => {
+      !session_allow_high_risk
+    }
+    (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::Gui) => !session_allow_gui,
+    (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::HighRisk) => {
+      !session_allow_high_risk
+    }
+  }
+}
+
+static NATIVE_APPROVAL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// RAII guard ensuring at most one native desktop-approval dialog is open
+/// at a time. A page (or prompt-injected model output) must not be able to
+/// spam approval dialogs to fatigue the user into clicking Allow;
+/// concurrent requests are denied instead of queued.
+pub struct NativeApprovalGuard {
+  _private: (),
+}
+
+impl Drop for NativeApprovalGuard {
+  fn drop(&mut self) {
+    NATIVE_APPROVAL_IN_FLIGHT.store(false, Ordering::SeqCst);
+  }
+}
+
+pub fn try_acquire_native_approval() -> Option<NativeApprovalGuard> {
+  if NATIVE_APPROVAL_IN_FLIGHT
+    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+    .is_ok()
+  {
+    Some(NativeApprovalGuard { _private: () })
+  } else {
+    None
+  }
 }
 
 #[derive(Debug, Clone)]
@@ -510,10 +581,16 @@ pub fn build_webview_desktop_bridge_js(
     }}
 
     function postToNative(requestId, rawJson, approved) {{
+      // SECURITY: page JS must never assert user approval. On desktop the
+      // approved flag is dropped entirely: native code treats every
+      // webview-originated action as unapproved and asks via a native OS
+      // dialog when the approval mode requires it. The flag is only kept
+      // on mobile, where the native side shows its own confirmation dialog
+      // before acting on it.
+      var effectiveApproved = isDesktop ? false : !!approved;
       if (isDesktop) {{
         try {{
           var url = 'growit-prime-desktop://action?id=' + encodeURIComponent(requestId)
-            + '&approved=' + (approved ? '1' : '0')
             + '&payload=' + encodeURIComponent(toUrlSafeB64(rawJson));
           window.location.href = url;
           return true;
@@ -522,14 +599,14 @@ pub fn build_webview_desktop_bridge_js(
       var payloadStr = JSON.stringify({{
         requestId: requestId,
         rawJson: rawJson,
-        approved: !!approved
+        approved: effectiveApproved
       }});
       if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.growitPrimeDesktop) {{
         window.webkit.messageHandlers.growitPrimeDesktop.postMessage(payloadStr);
         return true;
       }}
       if (window.__growitPrimeDesktop && typeof window.__growitPrimeDesktop.postAction === 'function') {{
-        window.__growitPrimeDesktop.postAction(requestId, rawJson, !!approved);
+        window.__growitPrimeDesktop.postAction(requestId, rawJson, effectiveApproved);
         return true;
       }}
       return false;
@@ -592,6 +669,10 @@ pub fn build_webview_desktop_bridge_js(
       btnOk.textContent = isBaseline ? '在电脑上执行' : '允许执行';
       btnOk.style.cssText = 'padding:5px 10px;border:none;border-radius:7px;background:#2563eb;color:#fff;font-size:12px;font-weight:600;cursor:pointer;';
       btnOk.onclick = function() {{
+        // This in-page click is NOT approval on desktop (postToNative
+        // forces approved=false there and native code prompts with an OS
+        // dialog when required). It only matters on mobile, where the
+        // native side still shows its own confirmation dialog.
         triggerExecute(el, info, true, true);
       }};
       var btnCancel = document.createElement('button');
@@ -639,7 +720,12 @@ pub fn build_webview_desktop_bridge_js(
         }}
         processedEls.add(el);
         if (isDesktop || isReadOnlyBatch(latest.items)) {{
-          triggerExecute(el, latest, isDesktop ? true : false, false);
+          // Streamed AI blocks are never pre-approved. On desktop the
+          // request goes to native code unapproved; native code applies
+          // the user's approval mode (AlwaysAsk always prompts natively,
+          // sensitive reads prompt unless AutoAll). On mobile only the
+          // read-only batch auto-sends, still unapproved.
+          triggerExecute(el, latest, false, false);
         }} else {{
           renderManualOrApproval(el, latest, false);
         }}
@@ -1238,6 +1324,13 @@ pub fn desktop_tool_schemas() -> Vec<Value> {
   ]
 }
 
+/// Sensitive-path guard for desktop file access (read/list/write),
+/// desktop_send_file and clipboard image reads. This is a denylist
+/// backstop behind the approval prompt: even an approved (or AutoAll)
+/// call must not read/write credential stores, browser cookie/login
+/// databases, key files, or this app's own data directory (which holds
+/// accounts.db with stored secrets). Callers should pass both the
+/// requested path and its canonicalized form so symlinks cannot bypass it.
 pub fn detect_sensitive_file_path(path: &std::path::Path) -> Option<&'static str> {
   let components: Vec<String> = path
     .components()
@@ -1253,7 +1346,15 @@ pub fn detect_sensitive_file_path(path: &std::path::Path) -> Option<&'static str
       ".kube" => return Some("Kubernetes 配置目录"),
       ".azure" => return Some("Azure 凭据目录"),
       ".docker" => return Some("Docker 凭据目录"),
+      ".password-store" => return Some("密码管理器目录"),
+      ".mozilla" => return Some("浏览器配置目录"),
+      ".git" => return Some("Git 仓库内部目录（可能含远程凭据）"),
       "keychains" => return Some("系统钥匙串目录"),
+      // This app's own data directory (bundle id / product name variants
+      // across macOS Application Support, Windows AppData, Linux XDG).
+      "com.growit.prime" | "growit prime" => {
+        return Some("Growit Prime 应用数据目录")
+      }
       _ => {}
     }
   }
@@ -1264,6 +1365,33 @@ pub fn detect_sensitive_file_path(path: &std::path::Path) -> Option<&'static str
     || normalized.ends_with("etc/sudoers")
   {
     return Some("系统敏感权限文件");
+  }
+  // Browser profile stores (cookies / saved logins) and cloud CLI creds.
+  const SENSITIVE_PATH_FRAGMENTS: &[&str] = &[
+    "google/chrome/",
+    "google-chrome/",
+    "chromium/",
+    "bravesoftware/",
+    "brave-browser/",
+    "mozilla/firefox/",
+    "microsoft/edge/",
+    "microsoft-edge/",
+    ".config/gcloud/",
+    ".config/gh/",
+    "application support/google/",
+    "application support/firefox/",
+    "application support/bravesoftware/",
+    "application support/microsoft edge/",
+    "appdata/local/google/",
+    "appdata/local/microsoft/edge/",
+    "appdata/local/bravesoftware/",
+    "appdata/roaming/mozilla/",
+  ];
+  if SENSITIVE_PATH_FRAGMENTS
+    .iter()
+    .any(|frag| normalized.contains(frag))
+  {
+    return Some("浏览器或云服务凭据目录");
   }
 
   if let Some(fname) = path
@@ -1277,15 +1405,39 @@ pub fn detect_sensitive_file_path(path: &std::path::Path) -> Option<&'static str
         | "id_ed25519"
         | "id_ecdsa"
         | "id_dsa"
+        | "authorized_keys"
         | ".netrc"
         | ".npmrc"
         | ".pypirc"
         | ".git-credentials"
         | "credentials.json"
+        | "credentials.toml"
         | "login data"
         | "cookies"
+        | "cookies.sqlite"
+        | "logins.json"
+        | "key4.db"
+        | "cert9.db"
+        | "web data"
+        | "local state"
+        | "wallet.dat"
+        | "accounts.db"
+        | "accounts.json"
+        | "accounts.json.bak"
+        | "dot_oauth.json"
+        | "gemini_rotated_cookie.json"
     ) {
       return Some("敏感凭据或密钥文件");
+    }
+    // Private-key / keystore file extensions. Public certs (.crt/.cer)
+    // and public keys (.pub) are intentionally not blocked.
+    if let Some(ext) = fname.rsplit('.').next().filter(|e| *e != fname) {
+      if matches!(
+        ext,
+        "pem" | "key" | "p12" | "pfx" | "keystore" | "jks" | "kdbx" | "ppk" | "keytab" | "ovpn"
+      ) {
+        return Some("私钥或密钥库文件");
+      }
     }
     if fname == ".env"
       || (fname.starts_with(".env.")
@@ -1303,25 +1455,25 @@ pub fn detect_sensitive_file_path(path: &std::path::Path) -> Option<&'static str
 #[cfg_attr(not(desktop), allow(dead_code))]
 pub fn classify_tool_risk(name: &str, args: &Value) -> DesktopToolRisk {
   match name {
-    "desktop_ui_tree"
-    | "desktop_screenshot"
-    | "desktop_browser" => DesktopToolRisk::ReadOnly,
+    // Only the background web fetch/search tool is truly read-only: it
+    // exposes no local data. Screenshot, UI tree, clipboard read and
+    // file read/list return local data to the model/page and are
+    // therefore sensitive (HighRisk): they must ask for approval unless
+    // the user explicitly chose AutoAll with Computer Use enabled.
+    "desktop_browser" => DesktopToolRisk::ReadOnly,
+    "desktop_ui_tree" | "desktop_screenshot" => DesktopToolRisk::HighRisk,
     "desktop_send_file" => DesktopToolRisk::HighRisk,
     "desktop_clipboard" => {
       let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("read");
       if matches!(action, "write" | "write_image") {
         DesktopToolRisk::Gui
       } else {
-        DesktopToolRisk::ReadOnly
-      }
-    }
-    "desktop_file" => {
-      if args.get("action").and_then(|v| v.as_str()) == Some("write") {
+        // "read" and any unknown action: treat as sensitive read.
         DesktopToolRisk::HighRisk
-      } else {
-        DesktopToolRisk::ReadOnly
       }
     }
+    // read, list and write are all sensitive; unknown actions too.
+    "desktop_file" => DesktopToolRisk::HighRisk,
     "desktop_shell" => DesktopToolRisk::HighRisk,
     "desktop_mouse" | "desktop_keyboard" | "desktop_open" => DesktopToolRisk::Gui,
     _ => DesktopToolRisk::HighRisk,
@@ -2030,6 +2182,37 @@ mod desktop_impl {
     PathBuf::from(trimmed)
   }
 
+  /// Reject sensitive paths even for approved/AutoAll calls. Checks the
+  /// requested path and, when it exists, its canonical form (so a symlink
+  /// into ~/.ssh or the app data dir cannot bypass the denylist); for a
+  /// not-yet-existing write target, checks the canonical parent joined
+  /// with the file name.
+  fn guard_sensitive_path(path: &Path) -> Result<(), String> {
+    if let Some(reason) = detect_sensitive_file_path(path) {
+      return Err(format!(
+        "安全策略拒绝访问敏感路径（{reason}）：{}",
+        path.display()
+      ));
+    }
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| {
+      match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+          .map(|p| p.join(name))
+          .unwrap_or_else(|_| path.to_path_buf()),
+        _ => path.to_path_buf(),
+      }
+    });
+    if canonical != path {
+      if let Some(reason) = detect_sensitive_file_path(&canonical) {
+        return Err(format!(
+          "安全策略拒绝访问敏感路径（{reason}）：{}",
+          canonical.display()
+        ));
+      }
+    }
+    Ok(())
+  }
+
   fn capture_ui_tree(max_nodes: usize) -> Result<String, String> {
     let limit = max_nodes.clamp(10, 120);
     let monitor = primary_monitor_bounds(0)?;
@@ -2213,6 +2396,9 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
   ) -> Result<DesktopToolOutput, String> {
     match name {
       "desktop_ui_tree" => {
+        // Sensitive read: respect the app blocklist/allowlist (e.g.
+        // password managers) before exposing the foreground UI tree.
+        check_app_guard(settings)?;
         let max_nodes = args
           .get("max_nodes")
           .and_then(|v| v.as_u64())
@@ -2225,6 +2411,9 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
         })
       }
       "desktop_screenshot" => {
+        // Sensitive read: respect the app blocklist/allowlist (e.g.
+        // password managers) before capturing the screen.
+        check_app_guard(settings)?;
         let display_idx = args
           .get("display_index")
           .and_then(|v| v.as_u64())
@@ -2442,17 +2631,22 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
           .unwrap_or("read")
           .to_string();
         match action.as_str() {
-          "read" => run_on_macos_main_thread(move || -> Result<DesktopToolOutput, String> {
-            let mut cb =
-              arboard::Clipboard::new().map_err(|e| format!("访问系统剪贴板失败: {e}"))?;
-            let txt = cb.get_text().unwrap_or_default();
-            let clipped: String = txt.chars().take(16_384).collect();
-            Ok(DesktopToolOutput {
-              text: clipped,
-              screenshot_jpeg_b64: None,
-              outbound_file: None,
-            })
-          })?,
+          "read" => {
+            // Sensitive read: respect the app blocklist/allowlist before
+            // exposing clipboard contents to the model/page.
+            check_app_guard(settings)?;
+            run_on_macos_main_thread(move || -> Result<DesktopToolOutput, String> {
+              let mut cb =
+                arboard::Clipboard::new().map_err(|e| format!("访问系统剪贴板失败: {e}"))?;
+              let txt = cb.get_text().unwrap_or_default();
+              let clipped: String = txt.chars().take(16_384).collect();
+              Ok(DesktopToolOutput {
+                text: clipped,
+                screenshot_jpeg_b64: None,
+                outbound_file: None,
+              })
+            })?
+          }
           "write" => {
             let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let char_count = text.chars().count();
@@ -2476,6 +2670,7 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
               .filter(|s| !s.is_empty())
               .ok_or_else(|| "write_image 需要提供本地图片路径 path".to_string())?;
             let path = expand_user_path(raw_path);
+            guard_sensitive_path(&path)?;
             let dyn_img = image::open(&path)
               .map_err(|e| format!("读取图片 {} 失败: {e}", path.display()))?;
             let rgba = dyn_img.to_rgba8();
@@ -2545,7 +2740,13 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
         let expanded = if target.contains("://") {
           target.to_string()
         } else {
-          expand_user_path(target).to_string_lossy().to_string()
+          let expanded_path = expand_user_path(target);
+          // Do not let desktop_open surface sensitive files (keys,
+          // credential stores, app data) in a GUI app for later capture.
+          if target.contains('/') || target.contains('\\') || target.starts_with('~') {
+            guard_sensitive_path(&expanded_path)?;
+          }
+          expanded_path.to_string_lossy().to_string()
         };
         open::that(&expanded).map_err(|e| format!("打开目标失败: {e}"))?;
         Ok(DesktopToolOutput {
@@ -2566,6 +2767,10 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
           .filter(|s| !s.is_empty())
           .ok_or_else(|| "文件路径不能为空".to_string())?;
         let path = expand_user_path(raw_path);
+        // Sensitive-path guard applies to read/list as well as write:
+        // credential stores, browser cookie/login DBs, key files and the
+        // app data dir are never exposed, even after approval/AutoAll.
+        guard_sensitive_path(&path)?;
         match action {
           "list" => {
             let rd = std::fs::read_dir(&path)
@@ -3450,17 +3655,23 @@ mod tests {
       classify_tool_risk("desktop_browser", &json!({"action": "fetch", "url": "https://example.com"})),
       DesktopToolRisk::ReadOnly
     );
+    // Sensitive reads are HighRisk, not ReadOnly: their results go back
+    // to the model/page, so they must ask unless AutoAll.
     assert_eq!(
       classify_tool_risk("desktop_ui_tree", &json!({})),
-      DesktopToolRisk::ReadOnly
+      DesktopToolRisk::HighRisk
     );
     assert_eq!(
       classify_tool_risk("desktop_screenshot", &json!({})),
-      DesktopToolRisk::ReadOnly
+      DesktopToolRisk::HighRisk
     );
     assert_eq!(
       classify_tool_risk("desktop_clipboard", &json!({"action": "read"})),
-      DesktopToolRisk::ReadOnly
+      DesktopToolRisk::HighRisk
+    );
+    assert_eq!(
+      classify_tool_risk("desktop_clipboard", &json!({})),
+      DesktopToolRisk::HighRisk
     );
     assert_eq!(
       classify_tool_risk("desktop_clipboard", &json!({"action": "write"})),
@@ -3476,7 +3687,11 @@ mod tests {
     );
     assert_eq!(
       classify_tool_risk("desktop_file", &json!({"action": "read", "path": "/tmp/a"})),
-      DesktopToolRisk::ReadOnly
+      DesktopToolRisk::HighRisk
+    );
+    assert_eq!(
+      classify_tool_risk("desktop_file", &json!({"action": "list", "path": "/tmp"})),
+      DesktopToolRisk::HighRisk
     );
     assert_eq!(
       classify_tool_risk("desktop_file", &json!({"action": "write", "path": "/tmp/a"})),
@@ -3486,6 +3701,119 @@ mod tests {
       classify_tool_risk("desktop_shell", &json!({"command": "ls"})),
       DesktopToolRisk::HighRisk
     );
+  }
+
+  #[test]
+  fn approval_decision_respects_mode_and_never_trusts_page() {
+    use ComputerUseApprovalMode::*;
+    // Webview-originated actions are always unapproved (native_approved
+    // = false): AlwaysAsk asks for everything sensitive, AutoGuiAskShell
+    // asks for HighRisk (incl. sensitive reads), AutoAll is the only
+    // mode that never asks.
+    for risk in [DesktopToolRisk::Gui, DesktopToolRisk::HighRisk] {
+      assert!(desktop_action_needs_approval(AlwaysAsk, risk, false, false, false));
+    }
+    assert!(desktop_action_needs_approval(
+      AutoGuiAskShell,
+      DesktopToolRisk::HighRisk,
+      false,
+      false,
+      false
+    ));
+    assert!(!desktop_action_needs_approval(
+      AutoGuiAskShell,
+      DesktopToolRisk::Gui,
+      false,
+      false,
+      false
+    ));
+    for risk in [
+      DesktopToolRisk::ReadOnly,
+      DesktopToolRisk::Gui,
+      DesktopToolRisk::HighRisk,
+    ] {
+      assert!(!desktop_action_needs_approval(AutoAll, risk, false, false, false));
+      assert!(!desktop_action_needs_approval(
+        AlwaysAsk,
+        risk,
+        true,
+        false,
+        false
+      ));
+    }
+    assert!(!desktop_action_needs_approval(
+      AlwaysAsk,
+      DesktopToolRisk::ReadOnly,
+      false,
+      false,
+      false
+    ));
+    // Session allowances only come from a native approval card choice.
+    assert!(!desktop_action_needs_approval(
+      AlwaysAsk,
+      DesktopToolRisk::HighRisk,
+      false,
+      false,
+      true
+    ));
+    assert!(desktop_action_needs_approval(
+      AlwaysAsk,
+      DesktopToolRisk::HighRisk,
+      false,
+      true,
+      false
+    ));
+  }
+
+  #[test]
+  fn sensitive_path_guard_blocks_credentials_and_app_data() {
+    use std::path::Path;
+    for blocked in [
+      "/Users/u/.ssh/id_ed25519",
+      "/Users/u/.ssh",
+      "/home/u/project/.env",
+      "/home/u/project/.env.production",
+      "/Users/u/Library/Application Support/com.growit.prime/accounts.db",
+      "/Users/u/AppData/Roaming/com.growit.prime/accounts.json.bak",
+      "/home/u/.local/share/com.growit.prime/profiles/x/dot_oauth.json",
+      "/Users/u/Library/Application Support/Google/Chrome/Default/Cookies",
+      "/Users/u/AppData/Local/Google/Chrome/User Data/Default/Login Data",
+      "/home/u/.mozilla/firefox/abc.default/cookies.sqlite",
+      "/home/u/certs/server.pem",
+      "/home/u/certs/private.key",
+      "/home/u/.aws/credentials",
+      "/home/u/repo/.git/config",
+      "/etc/shadow",
+    ] {
+      assert!(
+        detect_sensitive_file_path(Path::new(blocked)).is_some(),
+        "should block {blocked}"
+      );
+    }
+    for allowed in [
+      "/Users/u/Desktop/notes.txt",
+      "/home/u/project/.env.example",
+      "/home/u/project/src/main.rs",
+      "/home/u/certs/public.crt",
+      "/home/u/.ssh_backup/readme.txt",
+      "/Users/u/Documents/accounts-summary.csv",
+    ] {
+      assert!(
+        detect_sensitive_file_path(Path::new(allowed)).is_none(),
+        "should allow {allowed}"
+      );
+    }
+  }
+
+  #[test]
+  fn webview_bridge_js_never_asserts_approval_on_desktop() {
+    let js = build_webview_desktop_bridge_js(Some("macOS"), &[], true);
+    // No approved flag in the desktop navigation URL, and streamed
+    // blocks are not auto-executed as approved.
+    assert!(!js.contains("&approved="));
+    assert!(!js.contains("isDesktop ? true : false"));
+    assert!(js.contains("effectiveApproved = isDesktop ? false"));
+    assert!(js.contains("triggerExecute(el, latest, false, false)"));
   }
 
   #[test]
