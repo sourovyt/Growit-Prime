@@ -185,21 +185,22 @@ jobs:
         env:
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
         run: |
-          if [ -z "$SIGNING_KEY" ]; then echo "No SIGNING_KEY secret, skipping release signing patch. A debug signed APK will be built instead."; exit 0; fi
           python3 - <<'PYEOF'
-          import pathlib
+          import os, pathlib
           f = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
           s = f.read_text()
-          if "keystore.properties" not in s:
-              assert "import java.util.Properties" in s, "Expected import java.util.Properties in build.gradle.kts"
-              assert "android {" in s, "Expected 'android {' block in build.gradle.kts"
-              assert 'getByName("release") {' in s, 'Expected getByName("release") block in build.gradle.kts'
-              s = s.replace("android {", '''android {
+          assert "android {" in s, "Expected 'android {' block in build.gradle.kts"
+          if "useLegacyPackaging" not in s:
+              s = s.replace("android {", """android {
               packaging {
                   jniLibs {
                       useLegacyPackaging = true
                   }
-              }
+              }""", 1)
+          if os.environ.get("SIGNING_KEY") and "keystore.properties" not in s:
+              assert "import java.util.Properties" in s, "Expected import java.util.Properties in build.gradle.kts"
+              assert 'getByName("release") {' in s, 'Expected getByName("release") block in build.gradle.kts'
+              s = s.replace("android {", """android {
               signingConfigs {
                   create("release") {
                       val props = Properties()
@@ -210,12 +211,13 @@ jobs:
                       keyAlias = props.getProperty("keyAlias")
                       keyPassword = props.getProperty("keyPassword")
                   }
-              }''', 1)
+              }""", 1)
               s = s.replace('getByName("release") {', 'getByName("release") { signingConfig = signingConfigs.getByName("release")', 1)
-              f.write_text(s)
+          f.write_text(s)
           text = f.read_text()
-          assert 'signingConfig = signingConfigs.getByName("release")' in text, "Release signingConfig patch failed"
           assert 'useLegacyPackaging = true' in text, "useLegacyPackaging patch failed"
+          if os.environ.get("SIGNING_KEY"):
+              assert 'signingConfig = signingConfigs.getByName("release")' in text, "Release signingConfig patch failed"
           PYEOF
 
       - name: Configure permanent signing keystore
@@ -226,7 +228,7 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           if [ -z "$SIGNING_KEY" ]; then
-            echo "SIGNING_KEY secret is not set. Building a debug signed APK for testing. Add SIGNING_KEY, KEY_STORE_PASSWORD, ALIAS and KEY_PASSWORD secrets for a permanent release key."
+            echo "SIGNING_KEY secret is not set. Building an optimized release APK and signing it with a test key generated in CI. Add SIGNING_KEY, KEY_STORE_PASSWORD, ALIAS and KEY_PASSWORD secrets for a permanent release key."
             exit 0
           fi
           echo "$SIGNING_KEY" | base64 --decode > "$RUNNER_TEMP/release.jks"
@@ -242,20 +244,17 @@ jobs:
           SINGBOX_ANDROID_ABIS: arm64-v8a,armeabi-v7a
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
         run: |
-          if [ -n "$SIGNING_KEY" ]; then
-            npm run tauri -- android build --apk --target aarch64 --target armv7 --ci
-          else
-            npm run tauri -- android build --apk --debug --target aarch64 --target armv7 --ci
-          fi
+          npm run tauri -- android build --apk --target aarch64 --target armv7 --ci
 
       - name: Collect & verify universal APK
         env:
           VER: ${{ needs.version.outputs.version }}
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
         run: |
           mkdir -p out
-          apk=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*universal*.apk' ! -name '*-unsigned.apk' | sort | head -n 1)
+          apk=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*universal*.apk' | sort | head -n 1)
           if [ -z "$apk" ]; then
-            apk=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' ! -name '*-unsigned.apk' | sort | head -n 1)
+            apk=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | sort | head -n 1)
           fi
           if [ -z "$apk" ]; then
             echo "::error::No APK found under build/outputs/apk"
@@ -263,6 +262,15 @@ jobs:
             exit 1
           fi
           echo "Using APK: $apk"
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "No permanent signing key. Signing the optimized release APK with a test key generated in CI."
+            BT="$ANDROID_HOME/build-tools/36.0.0"
+            keytool -genkeypair -v -keystore "$RUNNER_TEMP/test-signing.jks" -storepass growitprime-test -keypass growitprime-test -alias growitprime-test -keyalg RSA -keysize 2048 -validity 365 -dname "CN=Growit Prime Test, O=Growit Prime, C=BD" >/dev/null
+            "$BT/zipalign" -f -p 4 "$apk" "$RUNNER_TEMP/aligned.apk"
+            "$BT/apksigner" sign --ks "$RUNNER_TEMP/test-signing.jks" --ks-pass pass:growitprime-test --key-pass pass:growitprime-test --ks-key-alias growitprime-test --out "$RUNNER_TEMP/signed.apk" "$RUNNER_TEMP/aligned.apk"
+            rm -f "$RUNNER_TEMP/test-signing.jks" "$RUNNER_TEMP/aligned.apk"
+            apk="$RUNNER_TEMP/signed.apk"
+          fi
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$apk"
           echo "Verifying both arm64-v8a and armeabi-v7a native libraries are bundled:"
           unzip -l "$apk" | grep -E "lib/(arm64-v8a|armeabi-v7a)/lib(growit_prime_lib|growit_prime_sing_box)\.so"
@@ -370,7 +378,7 @@ jobs:
             echo ""
             echo "> **Windows note:** Growit Prime is open source and built in GitHub Actions. The Windows build is not code signed yet, so SmartScreen may warn. Use the .msi installer or portable .zip, or click More info, then Run anyway."
             echo ""
-            echo "> **Android note:** Until a permanent release keystore is added in GitHub secrets, the APK is debug signed for testing. It installs, but a later release signed build will need a fresh install."
+            echo "> **Android note:** This is an optimized release build signed with a test key, until a permanent release keystore is added in GitHub secrets. The test signature may change between test releases, so uninstall the old version before installing a differently signed build."
             echo ""
             echo "> **Updates:** The app checks this GitHub repository for new releases."
           } > release_body.md
