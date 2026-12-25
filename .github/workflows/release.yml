@@ -1,0 +1,387 @@
+name: Build & Release (Windows + Android)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "src-tauri/**"
+      - "public/**"
+      - "scripts/**"
+      - "index.html"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/release.yml"
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  version:
+    name: Resolve Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - name: Compute monotonic semver
+        id: ver
+        run: |
+          PATCH=$((GITHUB_RUN_NUMBER))
+          VERSION="0.1.${PATCH}"
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Releasing Growit Prime ${VERSION} (${TAG})"
+
+  windows:
+    name: Windows x64 (NSIS)
+    needs: version
+    runs-on: windows-latest
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+
+      - name: Stamp version ${{ needs.version.outputs.version }}
+        env:
+          VER: ${{ needs.version.outputs.version }}
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("fs");
+            const ver = process.env.VER;
+            for (const p of ["package.json", "src-tauri/tauri.conf.json"]) {
+              const j = JSON.parse(fs.readFileSync(p, "utf8"));
+              j.version = ver;
+              fs.writeFileSync(p, JSON.stringify(j, null, 2) + "\n");
+            }
+            const cargo = fs.readFileSync("src-tauri/Cargo.toml", "utf8");
+            fs.writeFileSync("src-tauri/Cargo.toml", cargo.replace(/^version = "[^"]+"/m, `version = "${ver}"`));
+          '
+
+      - run: npm ci
+      - run: node scripts/restore-binary-assets.mjs
+
+      - name: Fetch sing-box sidecar binaries
+        run: node scripts/fetch-sing-box.mjs --targets x86_64-pc-windows-msvc
+
+      - name: Build Growit Prime (Tauri, MSI + NSIS installers)
+        run: npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis,msi --config src-tauri/tauri.desktop.conf.json --ci
+
+      - name: Collect Windows packages (MSI, NSIS, Portable ZIP)
+        env:
+          VER: ${{ needs.version.outputs.version }}
+        shell: bash
+        run: |
+          mkdir -p out
+          exe=$(find src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis -maxdepth 1 -type f -name '*-setup.exe' | head -n 1)
+          msi=$(find src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi -maxdepth 1 -type f -name '*.msi' | head -n 1)
+          app_bin="src-tauri/target/x86_64-pc-windows-msvc/release/growit-prime.exe"
+          sing_bin="src-tauri/binaries/sing-box-x86_64-pc-windows-msvc.exe"
+          if [ -z "$exe" ]; then
+            echo "::error::No NSIS *-setup.exe found"
+            exit 1
+          fi
+          if [ -z "$msi" ]; then
+            echo "::error::No WiX *.msi found"
+            exit 1
+          fi
+          if [ ! -f "$app_bin" ]; then
+            echo "::error::Compiled growit-prime.exe not found at $app_bin"
+            exit 1
+          fi
+          cp "$exe" "out/GrowitPrime_${VER}_x64-setup.exe"
+          cp "$msi" "out/GrowitPrime_${VER}_x64.msi"
+          mkdir -p "portable_stage/GrowitPrime_${VER}_x64"
+          cp "$app_bin" "portable_stage/GrowitPrime_${VER}_x64/GrowitPrime.exe"
+          if [ -f "$sing_bin" ]; then
+            cp "$sing_bin" "portable_stage/GrowitPrime_${VER}_x64/sing-box.exe"
+          fi
+          powershell.exe -NoProfile -Command "Compress-Archive -Path 'portable_stage/GrowitPrime_${VER}_x64' -DestinationPath 'out/GrowitPrime_${VER}_x64-portable.zip' -Force"
+          ls -lh out
+
+      - name: Upload Windows packages artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: growit-prime-windows-x64
+          path: |
+            out/GrowitPrime_*_x64.msi
+            out/GrowitPrime_*_x64-setup.exe
+            out/GrowitPrime_*_x64-portable.zip
+          if-no-files-found: error
+
+  android:
+    name: Android Universal (ARM64 + ARMv7a APK)
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Android SDK/NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Stamp version ${{ needs.version.outputs.version }}
+        env:
+          VER: ${{ needs.version.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const ver = process.env.VER;
+            for (const p of ["package.json", "src-tauri/tauri.conf.json"]) {
+              const j = JSON.parse(fs.readFileSync(p, "utf8"));
+              j.version = ver;
+              fs.writeFileSync(p, JSON.stringify(j, null, 2) + "\n");
+            }
+            const cargo = fs.readFileSync("src-tauri/Cargo.toml", "utf8");
+            fs.writeFileSync("src-tauri/Cargo.toml", cargo.replace(/^version = "[^"]+"/m, `version = "${ver}"`));
+          '
+
+      - run: npm ci
+      - run: node scripts/restore-binary-assets.mjs
+      - run: npm run tauri -- android init --ci --skip-targets-install
+
+      - name: Patch Gradle release signing & compressed jniLibs
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then echo "No SIGNING_KEY secret, skipping release signing patch. A debug signed APK will be built instead."; exit 0; fi
+          python3 - <<'PYEOF'
+          import pathlib
+          f = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
+          s = f.read_text()
+          if "keystore.properties" not in s:
+              assert "import java.util.Properties" in s, "Expected import java.util.Properties in build.gradle.kts"
+              assert "android {" in s, "Expected 'android {' block in build.gradle.kts"
+              assert 'getByName("release") {' in s, 'Expected getByName("release") block in build.gradle.kts'
+              s = s.replace("android {", '''android {
+              packaging {
+                  jniLibs {
+                      useLegacyPackaging = true
+                  }
+              }
+              signingConfigs {
+                  create("release") {
+                      val props = Properties()
+                      val pf = rootProject.file("keystore.properties")
+                      if (pf.exists()) { pf.inputStream().use { props.load(it) } }
+                      storeFile = file(props.getProperty("storeFile") ?: "release.keystore")
+                      storePassword = props.getProperty("storePassword")
+                      keyAlias = props.getProperty("keyAlias")
+                      keyPassword = props.getProperty("keyPassword")
+                  }
+              }''', 1)
+              s = s.replace('getByName("release") {', 'getByName("release") { signingConfig = signingConfigs.getByName("release")', 1)
+              f.write_text(s)
+          text = f.read_text()
+          assert 'signingConfig = signingConfigs.getByName("release")' in text, "Release signingConfig patch failed"
+          assert 'useLegacyPackaging = true' in text, "useLegacyPackaging patch failed"
+          PYEOF
+
+      - name: Configure permanent signing keystore
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "SIGNING_KEY secret is not set. Building a debug signed APK for testing. Add SIGNING_KEY, KEY_STORE_PASSWORD, ALIAS and KEY_PASSWORD secrets for a permanent release key."
+            exit 0
+          fi
+          echo "$SIGNING_KEY" | base64 --decode > "$RUNNER_TEMP/release.jks"
+          cat > src-tauri/gen/android/keystore.properties <<EOF
+          storeFile=$RUNNER_TEMP/release.jks
+          storePassword=$KEY_STORE_PASSWORD
+          keyAlias=$ALIAS
+          keyPassword=$KEY_PASSWORD
+          EOF
+
+      - name: Build universal APK (ARM64 + ARMv7a)
+        env:
+          SINGBOX_ANDROID_ABIS: arm64-v8a,armeabi-v7a
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          if [ -n "$SIGNING_KEY" ]; then
+            npm run tauri -- android build --apk --target aarch64 --target armv7 --ci
+          else
+            npm run tauri -- android build --apk --debug --target aarch64 --target armv7 --ci
+          fi
+
+      - name: Collect & verify universal APK
+        env:
+          VER: ${{ needs.version.outputs.version }}
+        run: |
+          mkdir -p out
+          apk=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*universal*.apk' ! -name '*-unsigned.apk' | sort | head -n 1)
+          if [ -z "$apk" ]; then
+            apk=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' ! -name '*-unsigned.apk' | sort | head -n 1)
+          fi
+          if [ -z "$apk" ]; then
+            echo "::error::No APK found under build/outputs/apk"
+            find src-tauri/gen/android/app/build/outputs/apk -type f
+            exit 1
+          fi
+          echo "Using APK: $apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$apk"
+          echo "Verifying both arm64-v8a and armeabi-v7a native libraries are bundled:"
+          unzip -l "$apk" | grep -E "lib/(arm64-v8a|armeabi-v7a)/lib(growit_prime_lib|growit_prime_sing_box)\.so"
+          for expected in \
+            "lib/arm64-v8a/libgrowit_prime_lib.so" \
+            "lib/arm64-v8a/libgrowit_prime_sing_box.so" \
+            "lib/armeabi-v7a/libgrowit_prime_lib.so" \
+            "lib/armeabi-v7a/libgrowit_prime_sing_box.so"; do
+            if ! unzip -l "$apk" | grep -q "$expected"; then
+              echo "::error::Missing expected native library in universal APK: $expected"
+              exit 1
+            fi
+          done
+          cp "$apk" "out/GrowitPrime_${VER}_android.apk"
+          ls -lh out
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: growit-prime-android-apk
+          path: out/GrowitPrime_*_android.apk
+          if-no-files-found: error
+
+  publish:
+    name: Publish Latest GitHub Release + latest.json
+    needs: [version, windows, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 10
+
+      - name: Download Windows & Android artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate latest.json manifest & release notes
+        env:
+          VER: ${{ needs.version.outputs.version }}
+          TAG: ${{ needs.version.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          ls -lh dist
+          git log -n 6 --pretty=format:"- %s" > release_notes.txt
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, pathlib
+
+          ver = os.environ["VER"]
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          dist = pathlib.Path("dist")
+          notes = pathlib.Path("release_notes.txt").read_text(encoding="utf-8").strip()
+          base = f"https://github.com/{repo}/releases/download/{tag}"
+
+          def asset_info(filename):
+              p = dist / filename
+              h = hashlib.sha256()
+              with p.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              return {
+                  "url": f"{base}/{filename}",
+                  "sha256": h.hexdigest(),
+                  "filename": filename,
+                  "size": p.stat().st_size,
+              }
+
+          exe_name = f"GrowitPrime_{ver}_x64-setup.exe"
+          apk_name = f"GrowitPrime_{ver}_android.apk"
+          manifest = {
+              "version": ver,
+              "notes": notes,
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "release_page_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "platforms": {
+                  "windows": asset_info(exe_name),
+                  "android": asset_info(apk_name),
+              },
+          }
+          (dist / "latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print((dist / "latest.json").read_text(encoding="utf-8"))
+          PY
+
+      - name: Publish Latest Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ needs.version.outputs.version }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          {
+            echo "### ✨ What's New in Growit Prime v${VER}"
+            echo ""
+            cat release_notes.txt
+            echo ""
+            echo "### ⬇️ Download"
+            echo ""
+            echo "| Platform | Package |"
+            echo "| :--- | :--- |"
+            echo "| 🪟 **Windows x64 (MSI Installer, recommended)** | \`GrowitPrime_${VER}_x64.msi\` |"
+            echo "| 🪟 **Windows x64 (Portable ZIP, no install)** | \`GrowitPrime_${VER}_x64-portable.zip\` |"
+            echo "| 🪟 **Windows x64 (NSIS Setup)** | \`GrowitPrime_${VER}_x64-setup.exe\` |"
+            echo "| 🤖 **Android (Universal, ARM64 + ARMv7a)** | \`GrowitPrime_${VER}_android.apk\` |"
+            echo ""
+            echo "> **Windows note:** Growit Prime is open source and built in GitHub Actions. The Windows build is not code signed yet, so SmartScreen may warn. Use the .msi installer or portable .zip, or click More info, then Run anyway."
+            echo ""
+            echo "> **Android note:** Until a permanent release keystore is added in GitHub secrets, the APK is debug signed for testing. It installs, but a later release signed build will need a fresh install."
+            echo ""
+            echo "> **Updates:** The app checks this GitHub repository for new releases."
+          } > release_body.md
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --latest --notes-file release_body.md
+          else
+            gh release create "$TAG" dist/* \
+              --latest \
+              --target "$GITHUB_SHA" \
+              --title "Growit Prime v${VER}" \
+              --notes-file release_body.md
+          fi
