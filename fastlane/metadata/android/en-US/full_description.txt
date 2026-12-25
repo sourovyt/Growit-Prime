@@ -1,0 +1,11 @@
+Growit Prime is a free and open source multi-account AI client, built with Tauri 2, Rust and React. It is maintained by Sourov.
+
+Features:
+- Unlimited accounts: keep Muse, ChatGPT, Claude, Gemini, DeepSeek, Grok, Manus and other AI accounts in one app.
+- Isolated sessions: each account has its own storage, so logins stay separate.
+- Broadcast and compare: send one prompt to several accounts and compare answers side by side.
+- Privacy PIN lock and no ads.
+
+Note: Growit Prime is an independent, unofficial open source client. It is not affiliated with or endorsed by Meta or any other AI provider.
+
+License: Apache-2.0.

@@ -1,0 +1,12 @@
+name = "growit-prime-sync-relay"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+
+[[durable_objects.bindings]]
+name = "RELAY_DROPS"
+class_name = "RelayDropDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayDropDO"]
